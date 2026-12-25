@@ -94,7 +94,7 @@ public final class GameActivity extends Activity implements DisplayManager.Displ
 
     private String start() {
         String e = Native.start(game.rom().getPath(), game.pack().getPath(), game.save().getPath(), game.readSaveType(), game.missed().getPath(), game.log().getPath(), about());
-        if (e == null) Native.pause(!front);
+        if (e == null) { applyPicture(); Native.pause(!front); }
         return e;
     }
 
@@ -234,18 +234,49 @@ public final class GameActivity extends Activity implements DisplayManager.Displ
         if (!started) { finish(); return; }
         if (menu != null && menu.isShowing()) return;
         releaseAll();
-        Native.pause(true);
-        String[] what = {"Resume", fast ? "Normal speed" : "Fast forward (or hold R2)", "Swap screens", swapButtons ? "A/B and X/Y: swapped" : "A/B and X/Y: as labelled", showStats ? "Hide speed" : "Show speed", "Quit"};
-        menu = new AlertDialog.Builder(this).setItems(what, (d, i) -> {
+        String[] what = {"Resume", fast ? "Normal speed" : "Fast forward (or hold R2)", "Picture: resolution and frame rate", "Swap screens", swapButtons ? "A/B and X/Y: swapped" : "A/B and X/Y: as labelled", showStats ? "Hide speed" : "Show speed", "Quit"};
+        show(new AlertDialog.Builder(this).setItems(what, (d, i) -> {
             switch (i) {
                 case 1: setFast(!fast); break;
-                case 2: swapScreens(); break;
-                case 3: swapButtons = !swapButtons; prefs.edit().putBoolean("swapButtons", swapButtons).apply(); break;
-                case 4: showStats = !showStats; prefs.edit().putBoolean("stats", showStats).apply(); break;
-                case 5: finish(); break;
+                case 2: pictureMenu(); break;
+                case 3: swapScreens(); break;
+                case 4: swapButtons = !swapButtons; prefs.edit().putBoolean("swapButtons", swapButtons).apply(); break;
+                case 5: showStats = !showStats; prefs.edit().putBoolean("stats", showStats).apply(); break;
+                case 6: finish(); break;
                 default: break;
             }
-        }).setOnDismissListener(d -> { menu = null; hideBars(); if (front && !isFinishing()) Native.pause(false); }).show();
+        }));
+    }
+
+    /** Shows a menu over the paused game; the game goes on when the last one closes. */
+    private void show(AlertDialog.Builder b) {
+        Native.pause(true);
+        AlertDialog[] me = new AlertDialog[1];
+        b.setOnDismissListener(d -> { if (menu != me[0]) return; menu = null; hideBars(); if (front && !isFinishing()) Native.pause(false); });
+        me[0] = b.create();
+        menu = me[0];
+        me[0].show();
+    }
+
+    private static final String[] SCALES = {"1x: as on the DS", "2x", "3x", "4x", "5x", "6x"};
+    private static final int[] RATES = {0, 60, 120};
+    private static final String[] RATE_NAMES = {"The game's own", "Smooth, up to 60 fps", "Smooth, up to 120 fps"};
+    private int scale() { return Math.max(1, Math.min(6, prefs.getInt("scale", 1))); }
+    private int rate() { int r = prefs.getInt("smooth", 0); return r == 120 ? 2 : r == 60 ? 1 : 0; }
+    private boolean soften() { return prefs.getBoolean("soften", false); }
+    private void applyPicture() { Native.picture(scale(), RATES[rate()], soften()); }
+
+    private void pictureMenu() {
+        String[] what = {"3D resolution: " + SCALES[scale() - 1], "Frame rate: " + RATE_NAMES[rate()], "2D graphics: " + (soften() ? "softened" : "sharp pixels"), "Done"};
+        show(new AlertDialog.Builder(this).setTitle("Picture").setItems(what, (d, i) -> {
+            if (i == 0) choose("3D resolution", SCALES, scale() - 1, n -> prefs.edit().putInt("scale", n + 1).apply());
+            else if (i == 1) choose("Frame rate", RATE_NAMES, rate(), n -> prefs.edit().putInt("smooth", RATES[n]).apply());
+            else if (i == 2) { prefs.edit().putBoolean("soften", !soften()).apply(); applyPicture(); pictureMenu(); }
+        }));
+    }
+
+    private void choose(String title, String[] names, int now, java.util.function.IntConsumer store) {
+        show(new AlertDialog.Builder(this).setTitle(title).setSingleChoiceItems(names, now, (d, n) -> { store.accept(n); applyPicture(); pictureMenu(); d.dismiss(); }));
     }
 
     private void releaseAll() { pressed = stick = 0; Native.keys(0); Native.touch(false, 0, 0); }

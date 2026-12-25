@@ -9,7 +9,8 @@ final class Native {
 
     static native String build(String rom, String pack, String learned);
     static native String start(String rom, String pack, String save, String saveType, String learned, String log, String about);
-    static native void setSurface(int screen, Surface surface);
+    static native void setSurface(int screen, Surface surface, int hz);
+    static native void picture(int scale, int smooth, boolean soften);
     static native void keys(int mask);
     static native void touch(boolean down, int x, int y);
     static native void fastForward(boolean on);

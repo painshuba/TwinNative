@@ -407,6 +407,47 @@ static void compose_line(Nds *s, int engine, int line, u16 *line_px) {
         if (objon) { seq_id[nseq] = 4; seq_pr[nseq++] = pr; }
         for (int i = 0; i < 4; i++) if (en[i] && bgprio[i] == pr) { seq_id[nseq] = i; seq_pr[nseq++] = pr; }
     }
+    HiLine hl;
+    if (is3d && s->hi && hires_line(s->hi, line, &hl)) {
+        /* for the high resolution picture: the pixel without the 3D layer, and what a 3D pixel there does */
+        for (int x = 0; x < SCREEN_W; x++) {
+            u8 m = wmask[x];
+            int id1 = 5, id2 = 5, found = 0, front = -1;    /* the first two layers but the 3D one; how many are before it */
+            u16 c1 = backdrop, c2 = backdrop;
+            for (int k = 0; k < nseq && found < 2; k++) {
+                int id = seq_id[k];
+                u16 col;
+                if (id == 0) { if (m & 1) front = found; continue; }
+                if (id == 4) { if (!((m & 0x10) && (obj.col[x] & 0x8000) && obj.prio[x] == seq_pr[k])) continue; col = obj.col[x]; }
+                else { if (!((m >> id) & 1) || !(bgs[id].px[x] & 0x8000)) continue; col = bgs[id].px[x]; }
+                if (!found++) { id1 = id; c1 = col; } else { id2 = id; c2 = col; }
+            }
+            u16 c = c1 & 0x7FFF, o = 0;
+            u8 kind = HK_FINAL, ea = 0, eb = 0;
+            int first = (bldcnt >> id1) & 1, behind = (bldcnt >> (8 + id2)) & 1, fx = m & 0x20;
+            int semi = fx && id1 == 4 && obj.semi[x];
+            if (semi && behind) c = obj.semi[x] == 2 ? blend_alpha(c1, c2, obj.eva[x], 16u - obj.eva[x]) : blend_alpha(c1, c2, eva, evb);
+            else if (fx && effect == 1 && first && behind) c = blend_alpha(c1, c2, eva, evb);
+            else if (fx && effect >= 2 && first) c = brighten(c, ey, effect == 2);
+            if (front == 0) {
+                kind = HK_FRONT;
+                if (fx && (bldcnt & 1)) {
+                    if (effect == 1 && ((bldcnt >> (8 + id1)) & 1)) { kind = HK_ALPHA; o = c1 & 0x7FFF; }
+                    else if (effect >= 2) { kind = effect == 2 ? HK_UP : HK_DOWN; ea = (u8)ey; }
+                }
+            } else if (front == 1) {
+                int second = (bldcnt >> 8) & 1;
+                o = c1 & 0x7FFF;
+                if (semi && second) { kind = HK_BEHIND; ea = obj.semi[x] == 2 ? obj.eva[x] : (u8)eva; eb = obj.semi[x] == 2 ? (u8)(16 - obj.eva[x]) : (u8)evb; }
+                else if (fx && effect == 1 && first && second) { kind = HK_BEHIND; ea = (u8)eva; eb = (u8)evb; }
+                else {
+                    if (fx && effect >= 2 && first) o = brighten(o, ey, effect == 2);
+                    if (o != c) kind = HK_OVER;
+                }
+            }
+            hl.without[x] = c; hl.other[x] = o; hl.kind[x] = kind; hl.ea[x] = ea; hl.eb[x] = eb;
+        }
+    }
     /* the layer behind the first is only looked at when a blend can use it */
     int need2 = effect == 1 || any_semi;
     if (!winen && effect == 0 && !any_semi) {
@@ -486,6 +527,8 @@ void gpu2d_render_line(Nds *s, int engine, int line, u32 *out) {
     if (cap) capture_line(s, line, gfx, fifo, dmode == 2);     /* after the display has read its VRAM line */
     u16 mb = rd16v(io + 0x6C);
     int mmode = mb >> 14; u32 mf = mb & 31; if (mf > 16) mf = 16;
+    if (engine == 0 && s->hi && dmode == 1 && (dispcnt & 0x108) == 0x108)
+        hires_line_done(s->hi, line, (s->powcnt1 >> 15) & 1 ? 0 : 1, rd16v(io + 0x10) & 0x1FF, (u32)mmode, mf);
     if (mmode == 1 || mmode == 2) {
         for (int x = 0; x < SCREEN_W; x++) out[x] = bgr555(brighten(line_px[x], mf, mmode == 1));
     } else {

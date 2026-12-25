@@ -6,6 +6,7 @@
 #include "save.h"
 #include "sound.h"
 #include "gpu3d.h"
+#include "hires.h"
 #include "firmware.h"
 #include "wifi.h"
 #include "dsi.h"
@@ -91,6 +92,7 @@ typedef struct Nds {
     Wifi wifi;
     Dsi dsi;
     Capture cap;
+    Hires *hi;                  /* the high resolution picture (hires.c), or NULL */
     BgRef bgref[2][2];          /* 2D engines: per engine, BG2 and BG3 */
 } Nds;
 

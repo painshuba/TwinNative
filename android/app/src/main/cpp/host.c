@@ -2,10 +2,13 @@
  * dev.twinnative.Native. One game per process (the dispatcher's caches are static): GameActivity has a
  * process of its own and ends it when the game is closed.
  *
- * Threads: `machine` runs the DS and paces it to 59.83 Hz; `present` copies finished frames to the two
- * windows, so a slow display never holds up the machine; AAudio's callback takes sound from a ring. */
+ * Threads: `machine` runs the DS and paces it to 59.83 Hz; `present` puts frames on the two windows (its
+ * own, larger or in-between ones when asked: runtime/hires.c), so a slow display never holds up the
+ * machine; AAudio's callback takes sound from a ring. */
 #include <aaudio/AAudio.h>
+#include <android/choreographer.h>
 #include <android/log.h>
+#include <android/looper.h>
 #include <android/native_window_jni.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -115,47 +118,114 @@ static void audio_open(void) {
 }
 
 /* ---- the screens ---- */
-#define SCALE 4         /* whole-pixel enlargement before the display's own smooth scaling: sharp pixels at any size */
+/* Pictures are enlarged by whole pixels to at least 4 times the DS's before the display's own smooth
+ * scaling: sharp pixels at any size. */
+static int enlarged(int scale) { int s = scale; while (s < 4) s += scale; return s; }
 static pthread_mutex_t win_mu = PTHREAD_MUTEX_INITIALIZER, frame_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t frame_cv = PTHREAD_COND_INITIALIZER;
-static ANativeWindow *win[2];
+static struct { ANativeWindow *w; int size, hz, rate, dirty; s64 posted; } win[2];      /* size: enlargement its buffers have; hz: the most its display can show */
 static u32 shown[2][SCREEN_W * SCREEN_H];
 static u32 frame_no;
 
-static void blit(ANativeWindow *w, const u32 *src) {
+/* the picture options, and the machinery behind them once it was first wanted */
+static atomic_int opt_scale = 1, opt_smooth, opt_soften;
+static _Atomic(Hires *) hires;
+static atomic_int hires_on, pic_ms10, pic_fps10;
+static int want_hires(void) { return (atomic_load(&opt_scale) > 1 || atomic_load(&opt_smooth) || atomic_load(&opt_soften)) && atomic_load(&hires); }
+
+static void blit(int i, const u32 *src, int scale) {
+    ANativeWindow *w = win[i].w;
+    int size = enlarged(scale), k = size / scale, sw = SCREEN_W * scale;
+    if (win[i].size != size) { ANativeWindow_setBuffersGeometry(w, SCREEN_W * size, SCREEN_H * size, WINDOW_FORMAT_RGBX_8888); win[i].size = size; }
     ANativeWindow_Buffer b;
     if (ANativeWindow_lock(w, &b, 0)) return;
-    if (b.width >= SCREEN_W * SCALE && b.height >= SCREEN_H * SCALE)
-        for (int y = 0; y < SCREEN_H; y++) {
-            u32 *d = (u32 *)b.bits + (size_t)y * SCALE * (size_t)b.stride;
-            for (int x = 0; x < SCREEN_W; x++) {
-                u32 p = src[y * SCREEN_W + x], q = 0xFF000000u | (p & 0xFF) << 16 | (p & 0xFF00) | (p >> 16 & 0xFF);   /* ARGB word to R, G, B, X bytes */
-                for (int k = 0; k < SCALE; k++) d[x * SCALE + k] = q;
-            }
-            for (int k = 1; k < SCALE; k++) memcpy(d + (size_t)k * (size_t)b.stride, d, SCREEN_W * SCALE * 4);
+    if (b.width >= SCREEN_W * size && b.height >= SCREEN_H * size)
+        for (int y = 0; y < SCREEN_H * scale; y++) {
+            u32 *d = (u32 *)b.bits + (size_t)(y * k) * (size_t)b.stride;
+            const u32 *p = src + y * sw;
+#define RGBX(p) (0xFF000000u | ((p) & 0xFF) << 16 | ((p) & 0xFF00) | ((p) >> 16 & 0xFF))      /* ARGB word to R, G, B, X bytes */
+            if (k == 1) for (int x = 0; x < sw; x++) d[x] = RGBX(p[x]);
+            else for (int x = 0; x < sw; x++) { u32 q = RGBX(p[x]); for (int j = 0; j < k; j++) d[x * k + j] = q; }
+            for (int j = 1; j < k; j++) memcpy(d + (size_t)j * (size_t)b.stride, d, (size_t)(sw * k) * 4);
         }
     ANativeWindow_unlockAndPost(w);
 }
 
+static s64 now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000LL + t.tv_nsec; }
+
+static s64 vsync_at;
+static void on_vsync(int64_t t, void *arg) { vsync_at = t; }
+/* the next refresh of the display, or a while without one */
+static s64 next_vsync(AChoreographer *c) {
+    vsync_at = 0;
+    if (c) {
+        AChoreographer_postFrameCallback64(c, on_vsync, 0);
+        for (int k = 0; k < 4 && !vsync_at; k++) ALooper_pollOnce(25, 0, 0, 0);
+    } else usleep(8000);
+    return vsync_at ? vsync_at : now_ns();
+}
+
 static void *present(void *arg) {
     static u32 mine[2][SCREEN_W * SCREEN_H];
+    static HiresImage img[2];
     u32 seen = 0;
+    int was = 0, pics = 0; s64 drawn = 0, mark = now_ns(), busy = 0;
+    ALooper_prepare(0);
+    AChoreographer *cho = AChoreographer_getInstance();
     setpriority(PRIO_PROCESS, 0, -4);
     for (;;) {
-        pthread_mutex_lock(&frame_mu);
-        while (atomic_load(&running) && frame_no == seen) pthread_cond_wait(&frame_cv, &frame_mu);
-        seen = frame_no;
-        memcpy(mine, shown, sizeof mine);
-        pthread_mutex_unlock(&frame_mu);
+        int hz = atomic_load(&fast) ? 0 : atomic_load(&opt_smooth), on = atomic_load(&hires_on), idle = 0;
+        s64 now;
+        if (on && hz && !atomic_load(&paused)) {
+            now = next_vsync(cho);
+            if (now - drawn < 1000000000LL / hz - 3000000) continue;        /* the display is faster than asked for */
+            drawn = now;
+        } else {
+            struct timespec until;
+            clock_gettime(CLOCK_REALTIME, &until);
+            until.tv_nsec += 100000000; if (until.tv_nsec >= 1000000000) { until.tv_nsec -= 1000000000; until.tv_sec++; }
+            pthread_mutex_lock(&frame_mu);
+            while (atomic_load(&running) && frame_no == seen && !idle) idle = pthread_cond_timedwait(&frame_cv, &frame_mu, &until) == ETIMEDOUT;
+            pthread_mutex_unlock(&frame_mu);
+            now = now_ns();
+            drawn = 0;
+        }
         if (!atomic_load(&running)) return 0;
+        pthread_mutex_lock(&frame_mu);
+        seen = frame_no;
+        if (!on) memcpy(mine, shown, sizeof mine);
+        pthread_mutex_unlock(&frame_mu);
+        int fresh = !idle || on != was;
+        s64 t0 = now_ns();
+        if (on) {
+            HiresOptions o = {atomic_load(&opt_scale), hz, atomic_load(&opt_soften)};
+            fresh = hires_draw(atomic_load(&hires), now, &o, img) || !was;
+            if (!img[0].px) continue;
+        } else for (int i = 0; i < 2; i++) img[i] = (HiresImage){mine[i], 1};
+        was = on;
         pthread_mutex_lock(&win_mu);
-        for (int i = 0; i < 2; i++) if (win[i]) blit(win[i], mine[i]);
+        for (int i = 0; i < 2; i++) {
+            if (!win[i].w) continue;
+            if (fresh) win[i].dirty = 1;
+            int rate = on && hz ? hz < win[i].hz ? hz : win[i].hz : 60;
+            if (win[i].rate != rate) { ANativeWindow_setFrameRate(win[i].w, rate == 60 ? 59.8261f : (float)rate, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT); win[i].rate = rate; }
+            /* the lower screen refreshes less often than the upper one: more than it shows would only wait in line */
+            if (!win[i].dirty || (on && hz && now - win[i].posted < 1000000000LL / win[i].hz - 3000000)) continue;
+            blit(i, img[i].px, img[i].scale);
+            win[i].dirty = 0; win[i].posted = now;
+        }
         pthread_mutex_unlock(&win_mu);
+        s64 t1 = now_ns();
+        if (fresh) { pics++; busy += t1 - t0; }
+        if (t1 - mark > 500000000LL) {
+            atomic_store(&pic_fps10, (int)(pics * 10000000000LL / (t1 - mark)));
+            atomic_store(&pic_ms10, pics ? (int)(busy / pics / 100000) : 0);
+            mark = t1; pics = 0; busy = 0;
+        }
     }
 }
 
 /* ---- the machine ---- */
-static s64 now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000LL + t.tv_nsec; }
 static void sleep_until(s64 t) { struct timespec s = {t / 1000000000LL, t % 1000000000LL}; while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &s, 0) == EINTR) {} }
 
 static void learn(Cpu *c, u32 pc, u32 thumb) {      /* code discovery missed: the next build compiles it */
@@ -280,6 +350,9 @@ static void *machine(void *arg) {
         g->keys = (u16)(atomic_load(&in_keys) & 0xFFF);
         g->touch_down = t >> 31;
         if (t >> 31) { g->touch_x = t >> 8 & 0xFF; g->touch_y = t & 0xFF; }
+        int hi = want_hires();
+        if (hi != atomic_load(&hires_on)) { hires_attach(g, hi ? atomic_load(&hires) : 0); atomic_store(&hires_on, hi); }
+        if (hi) hires_time(atomic_load(&hires), next + FRAME_NS);
         nds_run_frame(g);
         int ff = atomic_load(&fast);
         s16 snd[1024 * 2];
@@ -306,6 +379,12 @@ static void *machine(void *arg) {
             atomic_store(&load10, (int)(busy * 1000 / (frames * FRAME_NS)));
             place(ff ? 100 : atomic_load(&load10) / 10);
             if (t1 - logged > 10000000000LL) {      /* what a slow game's log needs */
+                if (hi) {
+                    int f3, pct;
+                    hires_info(atomic_load(&hires), &f3, &pct);
+                    fprintf(stderr, "picture: %dx, smooth %d, soften %d: %.1f pictures a second, %.1f ms each; the game's 3D %d a second, %d%% followed\n", atomic_load(&opt_scale), atomic_load(&opt_smooth),
+                            atomic_load(&opt_soften), atomic_load(&pic_fps10) / 10.0, atomic_load(&pic_ms10) / 10.0, f3, pct);
+                }
                 fprintf(stderr, "frame %u: %.1f fps, %.0f%% of a frame, worst %.1f ms, %lld late, interpreted %llu + %llu\n", n, atomic_load(&fps10) / 10.0, atomic_load(&load10) / 10.0,
                         (double)worst * 1e-6, (long long)late, (unsigned long long)g->arm9.interp_insns, (unsigned long long)g->arm7.interp_insns);
                 logged = t1; worst = 0; late = 0;
@@ -376,17 +455,26 @@ FN(jstring, start)(JNIEnv *e, jclass k, jstring jrom, jstring jpack, jstring jsa
     return bad ? (*e)->NewStringUTF(e, "no thread for the game") : 0;
 }
 
-/* screen 0 is the top one, 1 the bottom; surface may be null */
-FN(void, setSurface)(JNIEnv *e, jclass k, jint i, jobject surface) {
+/* screen 0 is the top one, 1 the bottom; surface may be null; hz: the fastest refresh its display has */
+FN(void, setSurface)(JNIEnv *e, jclass k, jint i, jobject surface, jint hz) {
     ANativeWindow *w = surface ? ANativeWindow_fromSurface(e, surface) : 0;
-    if (w) {
-        ANativeWindow_setBuffersGeometry(w, SCREEN_W * SCALE, SCREEN_H * SCALE, WINDOW_FORMAT_RGBX_8888);
-        ANativeWindow_setFrameRate(w, 59.8261f, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);
-    }
+    i &= 1;
     pthread_mutex_lock(&win_mu);            /* waits for a frame being drawn: the old surface may go after this returns */
-    if (win[i & 1]) ANativeWindow_release(win[i & 1]);
-    win[i & 1] = w;
+    if (win[i].w) ANativeWindow_release(win[i].w);
+    win[i].w = w; win[i].size = 0; win[i].rate = 0; win[i].hz = hz < 60 ? 60 : hz; win[i].dirty = 1; win[i].posted = 0;
     pthread_mutex_unlock(&win_mu);
+    pthread_mutex_lock(&frame_mu); frame_no++; pthread_cond_signal(&frame_cv); pthread_mutex_unlock(&frame_mu);
+}
+/* The picture: the 3D layer's size (1 to 6 times), pictures a second (0: the game's own), softened 2D. */
+FN(void, picture)(JNIEnv *e, jclass k, jint scale, jint smooth, jboolean soften) {
+    if ((scale > 1 || smooth || soften) && !atomic_load(&hires)) {
+        long n = sysconf(_SC_NPROCESSORS_CONF);
+        Hires *h = hires_create(n >= 6 ? 4 : n > 2 ? 2 : 1);
+        if (!h) fprintf(stderr, "picture: no memory for it\n");
+        atomic_store(&hires, h);
+    }
+    atomic_store(&opt_scale, scale < 1 ? 1 : scale > HIRES_MAX ? HIRES_MAX : scale);
+    atomic_store(&opt_smooth, smooth); atomic_store(&opt_soften, soften);
     pthread_mutex_lock(&frame_mu); frame_no++; pthread_cond_signal(&frame_cv); pthread_mutex_unlock(&frame_mu);
 }
 FN(void, keys)(JNIEnv *e, jclass k, jint mask) { atomic_store(&in_keys, (u32)mask); }
@@ -409,10 +497,17 @@ FN(void, stop)(JNIEnv *e, jclass k) {
 }
 /* frames per second, percent of the frame time used, instructions interpreted so far; or "!" when the game crashed */
 FN(jstring, stats)(JNIEnv *e, jclass k) {
-    char m[160];
+    char m[260];
     if (!g) return 0;
     if (g->arm9.stop || g->arm7.stop) snprintf(m, sizeof m, "!the game stopped at %08x (ARM%d)", g->arm9.stop ? g->arm9.r[15] : g->arm7.r[15], g->arm9.stop ? 9 : 7);
-    else snprintf(m, sizeof m, "%.1f fps, %.0f%% of a frame, %llu interpreted", atomic_load(&fps10) / 10.0, atomic_load(&load10) / 10.0,
-                  (unsigned long long)(g->arm9.interp_insns + g->arm7.interp_insns));
+    else {
+        int n = snprintf(m, sizeof m, "%.1f fps, %.0f%% of a frame, %llu interpreted", atomic_load(&fps10) / 10.0, atomic_load(&load10) / 10.0,
+                         (unsigned long long)(g->arm9.interp_insns + g->arm7.interp_insns));
+        if (atomic_load(&hires_on)) {
+            int f3, pct;
+            hires_info(atomic_load(&hires), &f3, &pct);
+            snprintf(m + n, sizeof m - (size_t)n, "\npicture %.0f fps, %.1f ms each; the game draws 3D at %d fps", atomic_load(&pic_fps10) / 10.0, atomic_load(&pic_ms10) / 10.0, f3);
+        }
+    }
     return (*e)->NewStringUTF(e, m);
 }

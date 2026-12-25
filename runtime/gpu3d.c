@@ -217,21 +217,32 @@ static void unshare(G3dClipVtx **v, int n) { for (int i = 0; i < n; i++) v[i]->r
 
 /* A polygon the vertex list completed: cull, clip, project and store it. Vertices of an
  * unclipped strip polygon that the previous one stored are shared, as in vertex RAM. */
+static void note(Nds *s, G3dClipVtx **v, int n, int shown) {        /* for the high resolution picture */
+    const Gpu3d *g = &s->g3d;
+    HiVertex h[4];
+    u32 id = (u32)g->prim * 0x9E3779B1u;
+    for (int i = 0; i < n; i++) {
+        id = (id << 5 | id >> 27) * 5 ^ v[i]->id;
+        h[i] = (HiVertex){v[i]->x, v[i]->y, v[i]->z, v[i]->w, v[i]->s, v[i]->t, (u8)clamp6(v[i]->r), (u8)clamp6(v[i]->g), (u8)clamp6(v[i]->b)};
+    }
+    hires_polygon(s->hi, h, n, id * 2654435761u, g->attr, g->texparam, g->pltt, g->viewport, shown);
+}
+
 static void polygon(Nds *s, G3dClipVtx **v, int n) {
     Gpu3d *g = &s->g3d;
     u32 attr = g->attr;
     int f = facing(v[0], v[1], v[2]);
     if (!f && n == 4) f = facing(v[0], v[2], v[3]);
-    if (!(f > 0 ? (attr >> 7) & 1 : f < 0 ? (attr >> 6) & 1 : 1)) { unshare(v, n); return; }  /* lines always show */
+    if (!(f > 0 ? (attr >> 7) & 1 : f < 0 ? (attr >> 6) & 1 : 1)) { if (s->hi) note(s, v, n, 0); unshare(v, n); return; }  /* lines always show */
     int clipped = 0, far = 0;
     for (int i = 0; i < n; i++) { clipped |= !inside(v[i]); far |= v[i]->z > v[i]->w; }
-    if (far && !(attr & (1u << 12))) { unshare(v, n); return; }
+    if (far && !(attr & (1u << 12))) { if (s->hi) note(s, v, n, 0); unshare(v, n); return; }
     G3dClipVtx c[CLIP_MAX];
     int m = n;
     for (int i = 0; i < n; i++) c[i] = *v[i];
     /* a polygon with nothing left, or (a twisted quad, which GBATEK forbids) more vertices than polygon
      * RAM takes, is dropped; that is no RAM overflow */
-    if (clipped && ((m = clip_polygon(c, n, c)) == 0 || m > G3D_POLY_VERTS)) { unshare(v, n); return; }
+    if (clipped && ((m = clip_polygon(c, n, c)) == 0 || m > G3D_POLY_VERTS)) { if (s->hi) note(s, v, n, 0); unshare(v, n); return; }
     G3dVertex sv[G3D_POLY_VERTS];
     for (int i = 0; i < m; i++) to_screen(g, &c[i], &sv[i]);
     if (!(attr & (1u << 13))) {         /* 0x0-dot polygons behind DISP_1DOT_DEPTH */
@@ -240,16 +251,18 @@ static void polygon(Nds *s, G3dClipVtx **v, int n) {
             dot &= sv[i].x == sv[0].x && sv[i].y == sv[0].y;
             near |= (u32)sv[i].w <= (u32)g->disp_1dot << 9;
         }
-        if (dot && !near) { unshare(v, n); return; }
+        if (dot && !near) { if (s->hi) note(s, v, n, 0); unshare(v, n); return; }
     }
     G3dList *L = &g->lists[g->cur];
     u32 fresh = 0;
     for (int i = 0; i < m; i++) fresh += clipped || v[i]->ram < 0;
     if (L->npoly >= G3D_MAX_POLYS || L->nvtx + fresh > G3D_MAX_VERTS) {
         g->disp3dcnt |= 0x2000;         /* polygon/vertex RAM overflow */
+        if (s->hi) note(s, v, n, 0);
         unshare(v, n);
         return;
     }
+    if (s->hi) note(s, v, n, 1);
     G3dPoly *P = &L->poly[L->npoly++];
     P->attr = attr; P->tex = g->texparam; P->pltt = g->pltt; P->n = (u8)m; P->translucent = 0;
     P->ymin = 255; P->ymax = -255;
@@ -279,7 +292,7 @@ static void vertex(Nds *s, s16 x, s16 y, s16 z) {
     }
     s32 c[4];
     xform(clip_mtx(g), x, y, z, 0x1000, c);
-    G3dClipVtx v = {c[0], c[1], c[2], c[3], g->s, g->t, g->r, g->g, g->b, -1};
+    G3dClipVtx v = {c[0], c[1], c[2], c[3], g->s, g->t, g->r, g->g, g->b, -1, ((u32)(u16)x | (u32)(u16)y << 16) * 2654435761u ^ (u32)(u16)z * 40503u};
     G3dClipVtx *st = g->strip;
     u32 k = g->nsub++;
     switch (g->prim) {
@@ -616,6 +629,7 @@ static void vblank(Nds *s) {
     Gpu3d *g = &s->g3d;
     if (!g->halted) return;
     g->cur ^= 1;
+    if (s->hi) hires_swap(s, g->lists[g->cur ^ 1].swap);
     g->lists[g->cur].npoly = g->lists[g->cur].nvtx = 0;
     g->lists[g->cur].swap = g->swap_next;   /* the swap's bits apply to the polygons after it, not before */
     g->halted = 0;

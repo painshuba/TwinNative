@@ -43,6 +43,7 @@ typedef struct {
 typedef struct {
     s32 x, y, z, w, s, t, r, g, b;
     s32 ram;                        /* its vertex RAM index when a strip can share it, else -1 */
+    u32 id;                         /* a hash of its model coordinates (hires.c) */
 } G3dClipVtx;
 
 typedef struct {

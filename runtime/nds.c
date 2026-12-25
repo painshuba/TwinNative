@@ -833,6 +833,11 @@ void nds_run_frame(Nds *s) {
         s->dispstat[0] &= ~2; s->dispstat[1] &= ~2;
         sound_line(s, line);
         gpu3d_line(s, line);
+        if (line == 262 && s->hi) {
+            u32 dispcnt;
+            memcpy(&dispcnt, s->io[0], 4);
+            hires_frame(s, (dispcnt & 8) && (s->powcnt1 & 8));
+        }
         rtc_line(s, line);
     }
     s->frame++;
