@@ -1,0 +1,10 @@
+build/
+*.nds
+*.sav
+*.twp
+*.apk
+.gradle/
+local.properties
+android/app/build/
+android/app/.cxx/
+__pycache__/

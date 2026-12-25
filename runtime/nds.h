@@ -64,6 +64,7 @@ typedef struct Nds {
     u32 fifo_last[2];
     u16 keys;                   /* pressed buttons (KEY_*) */
     int touch_down; int touch_x, touch_y;
+    int blow, lid;              /* TwinNative: air on the microphone; the lid is closed (nds_lid) */
     u16 powcnt1, exmemcnt;
     /* divider and square root */
     u16 divcnt, sqrtcnt;
@@ -100,6 +101,7 @@ Nds *nds_create(const u8 *rom, u32 rom_size);
 void nds_direct_boot(Nds *s, const u8 *arm9, u32 arm9_len);
 void nds_run_frame(Nds *s);
 void nds_remap(Nds *s);
+void nds_lid(Nds *s, int closed);
 void nds_request_irq(Nds *s, int cpu, u32 bits);
 /* A subsystem option ("--save", "game.sav"): returns 0 when no subsystem knows the name. */
 int nds_option(Nds *s, const char *name, const char *value);

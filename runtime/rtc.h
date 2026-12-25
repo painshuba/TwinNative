@@ -33,6 +33,7 @@ typedef struct {
 } Rtc;
 
 void rtc_init(struct Nds *s);
+void rtc_sync(struct Nds *s, long shift);   /* TwinNative: the device's time, moved by `shift` seconds */
 /* An I/O access (offset from 0x04000000, size 1, 2 or 4) this subsystem handles: returns 1
  * (with *v for a read), or 0 to leave it to nds.c. */
 int rtc_io_read(struct Nds *s, int cpu, u32 off, int size, u32 *v);

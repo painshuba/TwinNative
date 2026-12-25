@@ -29,21 +29,44 @@ Switch games are 64-bit ARM code, so Peanuts can patch them and run most instruc
 Code the search misses, or that a game changes or decrypts while it runs, is interpreted, so the game carries on.
 Missed addresses are remembered and compiled at the next start.
 
-## Controls
+## The library
 
-Buttons as labelled, the bottom screen by touch, the left stick as the D-pad. Hold R2 to fast forward. Back opens the menu:
-swap screens, swap A/B and X/Y, show speed, quit. A long press on a game imports or exports its save (`.sav`, as
-other DS emulators use) and exports a log.
-A copy of the save is kept at each start when it changed (the last 15), under Earlier saves.
+Cards show the last thing that was on a game's screen, or a picture you choose. The last game played is on top; the rest can be searched, sorted
+(A–Z, recent, most played), marked as favourites and renamed. **Settings > Data** adds a whole folder of games and makes a backup of all saves,
+states, cheats and settings. X (or a long press) on a game opens its options: its own settings, cheats, cover, and save files
+(`.sav`, as other DS emulators use). A copy of the save is kept at each start when it changed (the last 15), under Earlier saves.
+
+A launcher for games can start one with `dev.twinnative/.LibraryActivity`, the action `android.intent.action.VIEW` and the ROM's `content://` address.
+
+## Playing
+
+Buttons as labelled, the bottom screen by touch, the left stick as the D-pad. All of them can be changed, for all games or one. Back opens the menu.
+
+| Button | Does |
+| --- | --- |
+| R2 | fast forward, 2x to 6x or without a limit |
+| L2 | rewind, up to 2 minutes (off until you turn it on) |
+| R3 | swap the screens |
+| L3 | blow into the microphone |
+| any you like | quick save and load, close the lid, screenshot |
+
+**Save states** (8 slots, one quick, one kept on leaving if you want) hold the whole console, including the game's save. They are tied to this
+version of TwinNative, so the game's own save is the one to rely on. **Cheats** are Action Replay codes. The program of a game is compiled beforehand, so codes that
+rewrite it, not its data, may do nothing.
+
+**Screens** can be enlarged at 4:3, by whole pixels or to fill the display; moved up or down on each display; and with one display laid out side by side,
+one large, one above the other, or one at a time. Filters: sharp, smooth, LCD grid, scanlines, and the DS's paler colours.
+
+**Console** is what games see of its owner: name, message, language, birthday, colour, and a clock that can run ahead or behind.
 
 ## Picture
 
-Back opens the menu; **Picture** changes these while the game stands behind it:
+**Settings > Screens**, also in the menu while a game stands behind it:
 
 - **3D resolution**, 1x to 6x. The 3D scene is drawn again from the game's own models, not stretched. 2D graphics (text, menus, sprites) stay at the DS's resolution.
 - **Frame rate.** A DS game counts frames, so running it at more of them would speed it up. "Smooth" keeps its speed and draws moments between two
   of its 3D frames instead, up to 60 or 120 a second. The picture is then later by one of the game's 3D frames (about 1/30 s in a 30 fps game).
-- **2D graphics**: sharp pixels, or softened (Scale2x).
+- **Soften 2D graphics** rounds off their stairs (Scale2x).
 
 This runs beside the machine (`runtime/hires.c`) and changes nothing in it, so it cannot affect a game's logic or saves. Games that show 3D on both
 screens at once keep the DS's picture.
@@ -60,19 +83,21 @@ screens at once keep the DS's picture.
 ## Known gaps
 
 - 3D is drawn by the CPU, enlarged or not. High resolutions with 120 fps cost battery and may be too much for busy scenes.
-- No Wi-Fi or local multiplayer, microphone, or DSi-only games. No save states.
+- No Wi-Fi or local multiplayer, no DSi-only games, and the microphone only knows blowing.
+- No RetroAchievements, custom shaders, on-screen buttons, or import of cheat databases.
 - Timing is approximate (one cycle an instruction).
 - Copy-protection checks in retail games are untested.
 
 ## Tests
 
 `make test` on Linux, with clang, lld, llvm and Pillow: random code compiled against interpreted, every generated instruction
-against LLVM's assembler, overlays, save chips, the enlarged picture against the DS's, damaged files, and a homebrew program on the whole machine. On a PC the ARM64 code
+against LLVM's assembler, overlays, save chips, save states and rewind, cheat codes, the enlarged picture against the DS's, damaged files, and a homebrew program on the whole machine. On a PC the ARM64 code
 runs in a simulator (`tests/a64sim.c`); on an ARM64 machine it runs directly.
 
 ## Credits
 
 `runtime/` and `tests/rom/` come from [dsnative](https://github.com/owenqyzhang/dsnative) (MIT, see LICENSE.dsnative) with changes:
 the entry points for compiled code, longer overlay checks, and save chip detection. `rom.c` and `discover.c` follow its Python tools.
-The rest is MIT too. No code from [Peanuts Native](https://github.com/igawa6/peanuts-native) (GPL-3.0) is used; how the Thor treats displays and
-cores was learned from its notes. Not affiliated with Nintendo; bring your own dumps.
+The rest is MIT too. No code or artwork from [Peanuts Native](https://github.com/igawa6/peanuts-native) (GPL-3.0) or
+[WatermelonDS](https://github.com/SapphireRhodonite/WatermelonDS) (GPL-3.0) is used: how the Thor treats displays and cores was learned from the first one's notes, and the second one's
+settings and library were the model for the ones here. Not affiliated with Nintendo; bring your own dumps.

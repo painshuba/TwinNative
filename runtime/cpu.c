@@ -163,6 +163,7 @@ typedef struct {
 } BiosJob;
 
 static BiosJob jobs[2];         /* by CPU: [1] is the ARM9 */
+void *dsr_bios_jobs(u32 *len) { *len = sizeof jobs; return jobs; }      /* TwinNative: for save states (state.c) */
 
 static int ask(BiosJob *j, u32 req, u32 unit) { j->req = req; j->addr = j->src; j->src += unit; return (int)req; }
 static int dec_close(BiosJob *j) { j->st = ST_CLOSE; return ask(j, REQ_CLOSE, 0); }

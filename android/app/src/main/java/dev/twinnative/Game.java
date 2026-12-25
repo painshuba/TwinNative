@@ -14,6 +14,7 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Properties;
 import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
@@ -23,6 +24,9 @@ final class Game {
     final File dir;
     String title = "", code = "";
     Bitmap icon;
+    String name = "";           // the player's own, or empty
+    boolean favourite;
+    long last, seconds;         // when it was last played, and for how long in all
 
     Game(File dir) { this.dir = dir; }
 
@@ -35,6 +39,130 @@ final class Game {
     File log() { return new File(dir, "log.txt"); }
 
     File lastLog() { return new File(dir, "log-before.txt"); }  // the run before: the one that crashed, once the game was started again
+    File settings() { return new File(dir, "settings.txt"); }
+    File cheatFile() { return new File(dir, "cheats.txt"); }
+    File shot() { return new File(dir, "screen.png"); }         // both screens as the player last saw them
+    File state(String slot) { return new File(dir, "states/" + slot + ".tws"); }       // 1 to 8, quick, auto
+    File stateShot(String slot) { return new File(dir, "states/" + slot + ".png"); }
+    private File mine() { return new File(dir, "mine.txt"); }   // name and favourite: written by the library
+    private File played() { return new File(dir, "played.txt"); }       // written by the running game
+
+    String shown() { return name.isEmpty() ? title : name; }
+
+    private static Properties read(File f) {
+        Properties p = new Properties();
+        if (f.isFile()) try (InputStream in = new FileInputStream(f)) { p.load(in); } catch (IOException | IllegalArgumentException ignored) { }
+        return p;
+    }
+    /** In one step: a file is never half written. */
+    private static void write(File f, byte[] b) throws IOException {
+        File tmp = new File(f.getPath() + ".tmp");
+        Files.write(tmp.toPath(), b);
+        Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+    }
+    private static void write(File f, Properties p) {
+        java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+        try { p.store(b, null); write(f, b.toByteArray()); } catch (IOException e) { android.util.Log.w("TwinNative", "not stored: " + f.getName(), e); }
+    }
+    void readMine() {
+        Properties m = read(mine()), p = read(played());
+        name = m.getProperty("name", "");
+        favourite = "1".equals(m.getProperty("favourite"));
+        try { last = Long.parseLong(p.getProperty("last", "0")); seconds = Long.parseLong(p.getProperty("seconds", "0")); } catch (NumberFormatException e) { last = seconds = 0; }
+    }
+    void writeMine() { Properties m = new Properties(); m.setProperty("name", name); m.setProperty("favourite", favourite ? "1" : "0"); write(mine(), m); }
+    void addPlayed(long more) {
+        readMine();
+        Properties p = new Properties();
+        p.setProperty("last", String.valueOf(System.currentTimeMillis())); p.setProperty("seconds", String.valueOf(seconds + more));
+        write(played(), p);
+    }
+
+    /** One cheat code. */
+    static final class Cheat {
+        String name; boolean on; String code;
+        Cheat(String name, boolean on, String code) { this.name = name; this.on = on; this.code = code; }
+    }
+    /** The file: "[x] name" or "[ ] name", then the code's lines. */
+    List<Cheat> cheats() {
+        List<Cheat> out = new ArrayList<>();
+        if (cheatFile().isFile()) try {
+            for (String l : Files.readAllLines(cheatFile().toPath())) {
+                if (l.startsWith("[x] ") || l.startsWith("[ ] ")) out.add(new Cheat(l.substring(4), l.charAt(1) == 'x', ""));
+                else if (!out.isEmpty() && !l.trim().isEmpty()) out.get(out.size() - 1).code += l.trim() + "\n";
+            }
+        } catch (IOException ignored) { }
+        return out;
+    }
+    void writeCheats(List<Cheat> all) {
+        StringBuilder b = new StringBuilder();
+        for (Cheat c : all) b.append(c.on ? "[x] " : "[ ] ").append(c.name.replace('\n', ' ')).append('\n').append(c.code.trim()).append("\n");
+        try { write(cheatFile(), b.toString().getBytes(StandardCharsets.UTF_8)); } catch (IOException e) { android.util.Log.w("TwinNative", "cheats not stored", e); }
+    }
+    /** Pairs of eight hex digits and nothing half: what the runtime takes (runtime/cheat.c). Null when it isn't a code. */
+    static String cleanCode(String s) {
+        List<String> w = new ArrayList<>();
+        for (String x : s.split("[^0-9A-Za-z]+")) { if (x.isEmpty()) continue; if (!x.matches("[0-9A-Fa-f]{8}")) return null; w.add(x.toUpperCase(java.util.Locale.ROOT)); }
+        if (w.isEmpty() || w.size() % 2 != 0) return null;
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < w.size(); i += 2) b.append(w.get(i)).append(' ').append(w.get(i + 1)).append('\n');
+        return b.toString().trim();
+    }
+
+    static void writePicture(File f, Bitmap b) {
+        try {
+            File d = f.getParentFile();
+            if (!d.isDirectory() && !d.mkdirs()) return;
+            java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
+            b.compress(Bitmap.CompressFormat.PNG, 100, o);
+            write(f, o.toByteArray());
+        } catch (IOException e) { android.util.Log.w("TwinNative", "a picture was not stored", e); }
+    }
+
+    // ---- backup: everything of the games but the games ----
+
+    private static final Set<String> BACKED = Set.of("game.sav", "savetype.txt", "learned.txt", "settings.txt", "cheats.txt", "mine.txt", "played.txt", "screen.png", "cover.png");
+
+    static void backup(Context c, OutputStream out) throws IOException {
+        java.util.zip.ZipOutputStream z = new java.util.zip.ZipOutputStream(out);
+        put(z, "settings.txt", new File(c.getFilesDir(), "settings.txt"));
+        File[] dirs = root(c).listFiles();
+        if (dirs != null) for (File d : dirs) {
+            for (String n : BACKED) put(z, "games/" + d.getName() + "/" + n, new File(d, n));
+            File[] st = new File(d, "states").listFiles();
+            if (st != null) for (File f : st) if (!f.getName().endsWith(".tmp")) put(z, "games/" + d.getName() + "/states/" + f.getName(), f);
+        }
+        z.finish();
+    }
+    private static void put(java.util.zip.ZipOutputStream z, String name, File f) throws IOException {
+        if (!f.isFile()) return;
+        z.putNextEntry(new ZipEntry(name));
+        try (InputStream in = new FileInputStream(f)) { copy(in, z); }
+        z.closeEntry();
+    }
+    /** How many games it had something for. A game that isn't here finds its save when it is added. */
+    static int restore(Context c, InputStream in) throws IOException {
+        ZipInputStream z = new ZipInputStream(in);
+        Set<String> seen = new LinkedHashSet<>();
+        boolean any = false;
+        for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
+            String n = e.getName();
+            if (n.equals("settings.txt")) { write(new File(c.getFilesDir(), n), all(z)); any = true; continue; }
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("games/([A-Za-z0-9_-]+)/(states/)?([a-z0-9]+\\.[a-z]+)").matcher(n);        // nothing that could name a place elsewhere
+            if (!m.matches() || !(m.group(2) == null ? BACKED.contains(m.group(3)) : m.group(3).matches("([1-8]|quick|auto)\\.(tws|png)"))) continue;
+            Game g = new Game(new File(root(c), m.group(1)));
+            File to = new File(g.dir, (m.group(2) == null ? "" : "states/") + m.group(3));
+            if (!to.getParentFile().isDirectory() && !to.getParentFile().mkdirs()) throw new IOException("no storage for the games");
+            if (m.group(3).equals("game.sav")) g.keepSave();
+            write(to, all(z));
+            seen.add(m.group(1));
+            any = true;
+        }
+        if (!any) throw new IOException("this is not a backup of TwinNative");
+        return seen.size();
+    }
+    private static byte[] all(InputStream in) throws IOException { java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream(); copy(in, b); return b.toByteArray(); }
+
     File kept() { return new File(dir, "saves"); }
     private static final int KEEP = 15;
 
@@ -66,6 +194,7 @@ final class Game {
         File tmp = new File(dir, "import.tmp");
         try (OutputStream out = new FileOutputStream(tmp)) { copy(in, out); }
         keepSave();
+        Files.deleteIfExists(state("auto").toPath());       // it holds the save from before
         Files.move(tmp.toPath(), save().toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
     }
 
@@ -76,10 +205,29 @@ final class Game {
         File[] dirs = root(c).listFiles();
         if (dirs != null) for (File d : dirs) {
             Game g = new Game(d);
-            if (g.rom().isFile() && g.readBanner()) out.add(g);
+            if (g.rom().isFile() && g.readBanner()) { g.readMine(); out.add(g); }
         }
-        out.sort((a, b) -> a.title.compareToIgnoreCase(b.title));
+        out.sort((a, b) -> a.shown().compareToIgnoreCase(b.shown()));
         return out;
+    }
+
+    /** The name of a game's folder, from the first 0x160 bytes of its ROM; null when that isn't one. Versions and hacks of one game live side by side. */
+    static String id(byte[] h) {
+        if (h.length < 0x160 || crc(h, 0x15E) != (h[0x15E] & 0xFF | (h[0x15F] & 0xFF) << 8)) return null;
+        StringBuilder id = new StringBuilder();
+        for (int i = 12; i < 16; i++) id.append(Character.isLetterOrDigit((char) h[i]) && h[i] > 0 ? (char) h[i] : '_');
+        return id.append(String.format("-%02x%02x", h[0x15E], h[0x15F])).toString();
+    }
+    /** The game this ROM is, when it is here already. */
+    static Game find(Context c, InputStream in) throws IOException {
+        byte[] h = new byte[0x160];
+        int n = 0;
+        for (int k; n < h.length && (k = in.read(h, n, h.length - n)) > 0; ) n += k;
+        String id = n == h.length ? id(h) : null;
+        Game g = id == null ? null : new Game(new File(root(c), id));
+        if (g == null || !g.rom().isFile() || !g.readBanner()) return null;
+        g.readMine();
+        return g;
     }
 
     /** Copies a ROM (or the first .nds in a .zip) in. A game already here keeps its save. */
@@ -101,11 +249,9 @@ final class Game {
                 if (f.length() < 0x200) throw new IOException("this is not a DS ROM");
                 f.readFully(h);
             }
-            if (crc(h, 0x15E) != (h[0x15E] & 0xFF | (h[0x15F] & 0xFF) << 8)) throw new IOException("this is not a DS ROM, or it is damaged");
-            StringBuilder id = new StringBuilder();
-            for (int i = 12; i < 16; i++) id.append(Character.isLetterOrDigit((char) h[i]) && h[i] > 0 ? (char) h[i] : '_');
-            id.append(String.format("-%02x%02x", h[0x15E], h[0x15F]));      // versions and hacks of one game side by side
-            Game g = new Game(new File(root, id.toString()));
+            String id = id(h);
+            if (id == null) throw new IOException("this is not a DS ROM, or it is damaged");
+            Game g = new Game(new File(root, id));
             if (!g.dir.isDirectory() && !g.dir.mkdirs()) throw new IOException("no storage for the game");
             Files.move(tmp.toPath(), g.rom().toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
             return g;
@@ -126,7 +272,7 @@ final class Game {
     }
 
     /** The title and icon the DS menu shows. */
-    private boolean readBanner() {
+    boolean readBanner() {
         try (RandomAccessFile f = new RandomAccessFile(rom(), "r")) {
             byte[] h = new byte[0x200];
             f.readFully(h);
@@ -141,7 +287,7 @@ final class Game {
             int end = t.indexOf('\0');
             String[] lines = (end >= 0 ? t.substring(0, end) : t).split("\n");
             // two or three lines: the title, perhaps a subtitle, and the publisher last
-            if (lines.length > 0 && !lines[0].trim().isEmpty()) title = lines.length > 2 ? lines[0].trim() + ": " + lines[1].trim() : lines[0].trim();
+            if (lines.length > 0 && !lines[0].trim().isEmpty()) title = lines.length > 2 ? lines[0].trim() + (lines[0].trim().endsWith(":") ? " " : ": ") + lines[1].trim() : lines[0].trim();
             int[] pal = new int[16], px = new int[32 * 32];
             for (int i = 0; i < 16; i++) {
                 int v = b[0x220 + 2 * i] & 0xFF | (b[0x221 + 2 * i] & 0xFF) << 8;

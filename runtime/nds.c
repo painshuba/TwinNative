@@ -176,6 +176,10 @@ static void remap_cb(Cpu *c) { nds_remap(SYS(c)); }
 
 /* ---- interrupts ------------------------------------------------------------- */
 void nds_request_irq(Nds *s, int cpu, u32 bits) { s->ifl[cpu] |= bits; }
+void nds_lid(Nds *s, int closed) {
+    if (s->lid && !closed) nds_request_irq(s, 1, 1u << 22);     /* opening it wakes the console */
+    s->lid = closed;
+}
 static int irq_line(Cpu *c) { Nds *s = SYS(c); int k = CPU_OF(c); return (s->ime[k] & 1) && (s->ie[k] & s->ifl[k]); }
 static int irq_wake(Cpu *c) { Nds *s = SYS(c); int k = CPU_OF(c); return (s->ie[k] & s->ifl[k]) != 0; }
 
@@ -406,6 +410,7 @@ static u8 spi_transfer(Nds *s, u8 b) {
              * (the settings count pixels from 1: 0-based, 0x1F to 0xDF/0x9F, as touch_adc has it) */
             if (ch == 5) adc = s->touch_down ? touch_adc(s->touch_x, 0xE00 - 0x200, 0xE0 - 0x20) : 0;
             else if (ch == 1) adc = s->touch_down ? touch_adc(s->touch_y, 0x800 - 0x200, 0xA0 - 0x20) : 0xFFF;
+            else if (ch == 6 && s->blow) adc = 0x800 + ((u32)(s->time * 2654435761u) >> 21) - 0x400;     /* the microphone: loud noise */
             else adc = 0x800;
             s->touch_adc = (u16)(adc & 0xFFF);
             out = 0;
@@ -468,7 +473,7 @@ static u16 io_read16(Nds *s, int cpu, u32 a) {
     case 0x102: case 0x106: case 0x10A: case 0x10E: return s->tim[cpu][(a - 0x100) >> 2].ctrl;
     case 0x130: return (u16)(~s->keys & 0x3FF);
     case 0x136:
-        if (cpu == 1) return (u16)(0x7F & ~((s->keys & KEY_X) ? 1 : 0) & ~((s->keys & KEY_Y) ? 2 : 0) & ~(s->touch_down ? 0x40 : 0));
+        if (cpu == 1) return (u16)(0x7F & ~((s->keys & KEY_X) ? 1 : 0) & ~((s->keys & KEY_Y) ? 2 : 0) & ~(s->touch_down ? 0x40 : 0)) | (s->lid ? 0x80 : 0);
         return 0;
     case 0x180: return (u16)((s->ipcsync[cpu] & 0x4F00) | ((s->ipcsync[cpu ^ 1] >> 8) & 0xF));
     case 0x184: return fifocnt_read(s, cpu);

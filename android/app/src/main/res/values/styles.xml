@@ -4,4 +4,12 @@
         <item name="android:windowBackground">@android:color/black</item>
         <item name="android:colorAccent">#5BC8AF</item>
     </style>
+    <style name="DialogDark" parent="android:Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">#5BC8AF</item>
+        <item name="android:colorBackgroundFloating">#1A2421</item>
+    </style>
+    <style name="DialogLight" parent="android:Theme.Material.Light.Dialog.Alert">
+        <item name="android:colorAccent">#0F7862</item>
+        <item name="android:colorBackgroundFloating">#FFFFFF</item>
+    </style>
 </resources>

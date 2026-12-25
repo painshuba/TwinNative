@@ -217,4 +217,6 @@ static inline u32 dsr_ldpc(Cpu *c, u32 v) {
 
 #define R (c->r)
 
+void *dsr_bios_jobs(u32 *len);      /* BIOS calls waiting in a callback: part of the machine's state */
+void dsr_flush_cache(Cpu *c);          /* after memory or the page tables changed behind the CPU's back */
 #endif

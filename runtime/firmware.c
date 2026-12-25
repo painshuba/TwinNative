@@ -114,6 +114,21 @@ void firmware_init(Nds *s) {
     firmware_build(s->fw.data);
 }
 
+void firmware_owner(Nds *s, const u16 *name, int nl, const u16 *msg, int ml, int colour, int language, int month, int day) {
+    nl = nl < 0 ? 0 : nl > 10 ? 10 : nl; ml = ml < 0 ? 0 : ml > 26 ? 26 : ml;
+    for (int copy = 0; copy < 2; copy++) {
+        u8 *u = s->fw.data + FW_USER_SETTINGS + copy * 0x100;
+        memset(u + 0x06, 0, 0x14); memset(u + 0x1C, 0, 0x34);
+        for (int i = 0; i < nl; i++) put16(u + 0x06 + 2 * i, name[i]);
+        for (int i = 0; i < ml; i++) put16(u + 0x1C + 2 * i, msg[i]);
+        put16(u + 0x1A, (u16)nl); put16(u + 0x50, (u16)ml);
+        u[0x02] = (u8)(colour & 15);
+        if (month >= 1 && month <= 12 && day >= 1 && day <= 31) { u[0x03] = (u8)month; u[0x04] = (u8)day; }
+        u[0x64] = (u8)((u[0x64] & ~7) | (language >= 0 && language <= 5 ? language : 1));
+        put16(u + 0x72, crc16(0xFFFF, u, 0x70));
+    }
+}
+
 /* ---- the chip ------------------------------------------------------------------------------- */
 enum { OP_WRDI = 0x04, OP_RDSR = 0x05, OP_WREN = 0x06, OP_READ = 0x03, OP_FAST = 0x0B, OP_PW = 0x0A,
        OP_PP = 0x02, OP_PE = 0xDB, OP_SE = 0xD8, OP_DP = 0xB9, OP_RDP = 0xAB, OP_RDID = 0x9F };

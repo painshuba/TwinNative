@@ -26,8 +26,11 @@
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
+#include <zlib.h>
 #include "../../../../../aot/aot.h"
 #include "../../../../../runtime/nds.h"
+#include "../../../../../runtime/state.h"
+#include "../../../../../runtime/cheat.h"
 
 #define TAG "TwinNative"
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -58,6 +61,12 @@ static char learned_path[512];
 static pthread_t machine_th, present_th;
 static atomic_int running, paused, parked, fast, volume_off;
 static atomic_uint in_keys, in_touch;       /* touch: bit 31 down, x in 8-15, y in 0-7 */
+static atomic_int ff_speed = 400, ff_mute;    /* percent, 0: as fast as it goes */
+static atomic_int volume = 256, delay = 1640;   /* of 256; sound frames to keep waiting */
+static atomic_int rewinding, rewind_secs;
+static long clock_shift;                    /* seconds the game's clock is ahead of the device's */
+static u8 *boot; static u32 boot_len;       /* the machine as the game first starts: for a reset */
+static Cheats cheats;                       /* changed while the machine stands still */
 static atomic_int fps10, load10;            /* frames per second and share of the frame time used, times 10 */
 
 /* ---- sound: a ring from the machine to AAudio, 32768 Hz to 48000 Hz ---- */
@@ -78,16 +87,16 @@ static void ring_push(const s16 *f, u32 n) {
 static aaudio_data_callback_result_t audio_cb(AAudioStream *st, void *user, void *out, int32_t n) {
     s16 *o = out;
     u32 r = atomic_load_explicit(&ring_r, memory_order_relaxed), have = atomic_load_explicit(&ring_w, memory_order_acquire) - r;
-    /* the display and sound clocks drift apart: play up to 0.5% faster or slower to keep about 50 ms waiting */
-    double drift = ((double)have - 1640.0) / 1640.0 * 0.005;
+    /* the display and sound clocks drift apart: play up to 0.5% faster or slower to keep `delay` waiting */
+    double wait = atomic_load(&delay), drift = ((double)have - wait) / wait * 0.005;
     drift = drift > 0.005 ? 0.005 : drift < -0.005 ? -0.005 : drift;
     double step = 32768.0 / AAudioStream_getSampleRate(st) * (1.0 + drift);
-    int mute = atomic_load(&volume_off);
+    int vol = atomic_load(&volume_off) || atomic_load(&rewinding) || (atomic_load(&fast) && atomic_load(&ff_mute)) ? 0 : atomic_load(&volume);
     for (int32_t i = 0; i < n; i++) {
         for (rpos += step; rpos >= 1.0 && have; rpos -= 1.0, have--, r++) { last[0] = ring[r % RING][0]; last[1] = ring[r % RING][1]; }
         if (rpos >= 1.0) rpos -= (double)(int)rpos;         /* nothing left: hold, fading out */
         const s16 *nx = have ? ring[r % RING] : last;
-        for (int c = 0; c < 2; c++) o[2 * i + c] = mute ? 0 : (s16)(last[c] + (nx[c] - last[c]) * rpos);
+        for (int c = 0; c < 2; c++) o[2 * i + c] = (s16)((last[c] + (nx[c] - last[c]) * rpos) * vol / 256);
         if (!have) { last[0] = (s16)(last[0] * 63 / 64); last[1] = (s16)(last[1] * 63 / 64); }
     }
     atomic_store_explicit(&ring_r, r, memory_order_release);
@@ -133,9 +142,22 @@ static _Atomic(Hires *) hires;
 static atomic_int hires_on, pic_ms10, pic_fps10;
 static int want_hires(void) { return (atomic_load(&opt_scale) > 1 || atomic_load(&opt_smooth) || atomic_load(&opt_soften)) && atomic_load(&hires); }
 
+enum { SHARP, SMOOTH, GRID, LINES };
+static atomic_int opt_filter, opt_colours, repaint;
+
+#define RGBX(p) (0xFF000000u | ((p) & 0xFF) << 16 | ((p) & 0xFF00) | ((p) >> 16 & 0xFF))      /* ARGB word to R, G, B, X bytes */
+/* The DS's panels show paler, softer colours than a phone's: each colour takes in some of the others. */
+static u32 panel(u32 p) {
+    u32 r = p >> 16 & 0xFF, g = p >> 8 & 0xFF, b = p & 0xFF;
+    return (r * 208 + g * 40 + b * 8) >> 8 << 16 | (r * 20 + g * 204 + b * 32) >> 8 << 8 | (r * 24 + g * 36 + b * 180) >> 8;
+}
+static u32 dim(u32 q, u32 of4) { return 0xFF000000u | ((q & 0xFF00FF) * of4 >> 2 & 0xFF00FF) | ((q & 0xFF00) * of4 >> 2 & 0xFF00); }
+
 static void blit(int i, const u32 *src, int scale) {
+    static u32 row[SCREEN_W * HIRES_MAX];
     ANativeWindow *w = win[i].w;
-    int size = enlarged(scale), k = size / scale, sw = SCREEN_W * scale;
+    int filter = atomic_load(&opt_filter), colours = atomic_load(&opt_colours);
+    int size = filter == SMOOTH ? scale : enlarged(scale), k = size / scale, sw = SCREEN_W * scale;      /* smooth: the display does all of the enlarging */
     if (win[i].size != size) { ANativeWindow_setBuffersGeometry(w, SCREEN_W * size, SCREEN_H * size, WINDOW_FORMAT_RGBX_8888); win[i].size = size; }
     ANativeWindow_Buffer b;
     if (ANativeWindow_lock(w, &b, 0)) return;
@@ -143,10 +165,16 @@ static void blit(int i, const u32 *src, int scale) {
         for (int y = 0; y < SCREEN_H * scale; y++) {
             u32 *d = (u32 *)b.bits + (size_t)(y * k) * (size_t)b.stride;
             const u32 *p = src + y * sw;
-#define RGBX(p) (0xFF000000u | ((p) & 0xFF) << 16 | ((p) & 0xFF00) | ((p) >> 16 & 0xFF))      /* ARGB word to R, G, B, X bytes */
+            if (colours) { for (int x = 0; x < sw; x++) row[x] = panel(p[x]); p = row; }
             if (k == 1) for (int x = 0; x < sw; x++) d[x] = RGBX(p[x]);
             else for (int x = 0; x < sw; x++) { u32 q = RGBX(p[x]); for (int j = 0; j < k; j++) d[x * k + j] = q; }
-            for (int j = 1; j < k; j++) memcpy(d + (size_t)j * (size_t)b.stride, d, (size_t)(sw * k) * 4);
+            if (filter == GRID) for (int x = size - 1; x < sw * k; x += size) d[x] = dim(d[x], 3);       /* a gap after each of the DS's own pixels */
+            int last = filter >= GRID && (y * k + k) % size == 0;
+            for (int j = 1; j < k - last; j++) memcpy(d + (size_t)j * (size_t)b.stride, d, (size_t)(sw * k) * 4);
+            if (last) {
+                u32 *g = d + (size_t)(k - 1) * (size_t)b.stride;
+                for (int x = 0; x < sw * k; x++) g[x] = dim(d[x], filter == GRID ? 3 : 2);
+            }
         }
     ANativeWindow_unlockAndPost(w);
 }
@@ -195,13 +223,14 @@ static void *present(void *arg) {
         seen = frame_no;
         if (!on) memcpy(mine, shown, sizeof mine);
         pthread_mutex_unlock(&frame_mu);
-        int fresh = !idle || on != was;
+        int fresh = !idle || on != was, again = atomic_exchange(&repaint, 0);
         s64 t0 = now_ns();
         if (on) {
             HiresOptions o = {atomic_load(&opt_scale), hz, atomic_load(&opt_soften)};
             fresh = hires_draw(atomic_load(&hires), now, &o, img) || !was;
             if (!img[0].px) continue;
         } else for (int i = 0; i < 2; i++) img[i] = (HiresImage){mine[i], 1};
+        fresh |= again;
         was = on;
         pthread_mutex_lock(&win_mu);
         for (int i = 0; i < 2; i++) {
@@ -333,6 +362,7 @@ static void *machine(void *arg) {
     hint_open();
     s64 next = now_ns(), mark = next, busy = 0, worst = 0, late = 0, logged = next;
     int frames = 0, was_fast = 0;
+    Rewind *back = 0; int back_secs = 0;
     for (u32 n = 1; atomic_load(&running); n++) {
         if (atomic_load(&paused)) {
             save_flush(g);
@@ -345,19 +375,40 @@ static void *machine(void *arg) {
             continue;
         }
         if (atomic_load(&audio_lost)) audio_open();
+        int secs = atomic_load(&rewind_secs);
+        if (secs != back_secs) { rewind_free(back); back = secs ? rewind_create((size_t)160 << 20, (u32)secs * 2) : 0; back_secs = secs; }
+        if (back && atomic_load(&rewinding)) {      /* steps of half a second, 12 a second; at the oldest one the picture stands still */
+            s16 none[1024 * 2];
+            if (rewind_pop(back, g)) {
+                g->keys = 0; g->touch_down = 0;
+                nds_run_frame(g);
+                while (nds_audio_take(g, none, 1024) == 1024) {}
+                pthread_mutex_lock(&frame_mu); memcpy(shown, g->fb, sizeof shown); frame_no++; pthread_cond_signal(&frame_cv); pthread_mutex_unlock(&frame_mu);
+            }
+            next = now_ns() + 5 * FRAME_NS;
+            sleep_until(next);
+            mark = now_ns(); busy = 0; frames = 0;
+            continue;
+        }
+        if (back && n % 30 == 0) rewind_push(back, g);
         s64 t0 = now_ns();
-        u32 t = atomic_load(&in_touch);
-        g->keys = (u16)(atomic_load(&in_keys) & 0xFFF);
+        u32 t = atomic_load(&in_touch), in = atomic_load(&in_keys);
+        g->keys = (u16)(in & 0xFFF);
+        g->blow = in >> 12 & 1;
+        if (g->lid != (int)(in >> 13 & 1)) nds_lid(g, in >> 13 & 1);
         g->touch_down = t >> 31;
         if (t >> 31) { g->touch_x = t >> 8 & 0xFF; g->touch_y = t & 0xFF; }
         int hi = want_hires();
         if (hi != atomic_load(&hires_on)) { hires_attach(g, hi ? atomic_load(&hires) : 0); atomic_store(&hires_on, hi); }
         if (hi) hires_time(atomic_load(&hires), next + FRAME_NS);
+        if (cheats.n) cheat_run(&cheats, g);
         nds_run_frame(g);
-        int ff = atomic_load(&fast);
+        int ff = atomic_load(&fast), speed = ff ? atomic_load(&ff_speed) : 100, one = speed ? speed / 100 : 6;     /* one frame of `one` is shown */
+        if (one < 1) one = 1;
+        s64 due = speed ? FRAME_NS * 100 / speed : 0;
         s16 snd[1024 * 2];
-        for (u32 k; (k = nds_audio_take(g, snd, 1024)) != 0;) { if (!ff || n % 4 == 0) ring_push(snd, k); if (k < 1024) break; }
-        if (!ff || n % 4 == 0) {
+        for (u32 k; (k = nds_audio_take(g, snd, 1024)) != 0;) { if (n % (u32)one == 0) ring_push(snd, k); if (k < 1024) break; }
+        if (n % (u32)one == 0) {
             pthread_mutex_lock(&frame_mu);
             memcpy(shown, g->fb, sizeof shown);
             frame_no++;
@@ -370,7 +421,7 @@ static void *machine(void *arg) {
         if (t1 - t0 > worst) worst = t1 - t0;
         if (t1 - t0 > FRAME_NS) late++;
         if (hint.session) {
-            if (ff != was_fast) hint.target(hint.session, ff ? FRAME_NS / 4 : FRAME_NS);
+            if (ff != was_fast) hint.target(hint.session, due ? due : FRAME_NS / 8);
             hint.report(hint.session, t1 - t0);
         }
         was_fast = ff;
@@ -392,11 +443,12 @@ static void *machine(void *arg) {
             mark = t1; busy = 0; frames = 0;
         }
         if (g->arm9.stop && g->arm7.stop) break;
-        next += ff ? FRAME_NS / 4 : FRAME_NS;
+        next = due ? next + due : t1;
         if (t1 > next + 3 * FRAME_NS) next = t1;        /* far behind: don't rush to catch up */
         else sleep_until(next);
     }
     audio_close();
+    rewind_free(back);
     nds_shutdown(g);
     return 0;
 }
@@ -425,6 +477,16 @@ FN(jstring, build)(JNIEnv *e, jclass k, jstring jrom, jstring jpack, jstring jle
     return (*e)->NewStringUTF(e, msg);
 }
 
+/* The DS's owner, for the next start: colour, language, month and day of birth. */
+static struct { int set, nl, ml, v[4]; u16 name[10], msg[26]; } owner;
+FN(void, owner)(JNIEnv *e, jclass k, jstring name, jstring message, jint colour, jint language, jint month, jint day) {
+    owner.nl = (*e)->GetStringLength(e, name); if (owner.nl > 10) owner.nl = 10;
+    owner.ml = (*e)->GetStringLength(e, message); if (owner.ml > 26) owner.ml = 26;
+    (*e)->GetStringRegion(e, name, 0, owner.nl, (jchar *)owner.name);
+    (*e)->GetStringRegion(e, message, 0, owner.ml, (jchar *)owner.msg);
+    owner.v[0] = colour; owner.v[1] = language; owner.v[2] = month; owner.v[3] = day; owner.set = 1;
+}
+
 /* Starts the game; null, or what went wrong. saveType may be empty. */
 FN(jstring, start)(JNIEnv *e, jclass k, jstring jrom, jstring jpack, jstring jsave, jstring jtype, jstring jlearned, jstring jlog, jstring jabout) {
     char rom[512], path[512], save[512], type[32], log[512], err[200];
@@ -445,7 +507,11 @@ FN(jstring, start)(JNIEnv *e, jclass k, jstring jrom, jstring jpack, jstring jsa
     pack_attach(&pack, &g->arm9, &g->arm7);
     g->arm9.log_miss = g->arm7.log_miss = learn;
     crash_watch();
+    if (owner.set) firmware_owner(g, owner.name, owner.nl, owner.msg, owner.ml, owner.v[0], owner.v[1], owner.v[2], owner.v[3]);
+    rtc_sync(g, clock_shift);
     nds_direct_boot(g, pack.arm9, pack.arm9_len);
+    boot = malloc(state_size(g));
+    boot_len = boot ? state_write(g, boot) : 0;
     atomic_store(&running, 1);
     pthread_attr_t at;
     pthread_attr_init(&at);
@@ -466,7 +532,7 @@ FN(void, setSurface)(JNIEnv *e, jclass k, jint i, jobject surface, jint hz) {
     pthread_mutex_lock(&frame_mu); frame_no++; pthread_cond_signal(&frame_cv); pthread_mutex_unlock(&frame_mu);
 }
 /* The picture: the 3D layer's size (1 to 6 times), pictures a second (0: the game's own), softened 2D. */
-FN(void, picture)(JNIEnv *e, jclass k, jint scale, jint smooth, jboolean soften) {
+FN(void, picture)(JNIEnv *e, jclass k, jint scale, jint smooth, jboolean soften, jint filter, jboolean colours) {
     if ((scale > 1 || smooth || soften) && !atomic_load(&hires)) {
         long n = sysconf(_SC_NPROCESSORS_CONF);
         Hires *h = hires_create(n >= 6 ? 4 : n > 2 ? 2 : 1);
@@ -475,6 +541,7 @@ FN(void, picture)(JNIEnv *e, jclass k, jint scale, jint smooth, jboolean soften)
     }
     atomic_store(&opt_scale, scale < 1 ? 1 : scale > HIRES_MAX ? HIRES_MAX : scale);
     atomic_store(&opt_smooth, smooth); atomic_store(&opt_soften, soften);
+    atomic_store(&opt_filter, filter); atomic_store(&opt_colours, colours); atomic_store(&repaint, 1);
     pthread_mutex_lock(&frame_mu); frame_no++; pthread_cond_signal(&frame_cv); pthread_mutex_unlock(&frame_mu);
 }
 FN(void, keys)(JNIEnv *e, jclass k, jint mask) { atomic_store(&in_keys, (u32)mask); }
@@ -484,11 +551,99 @@ FN(void, touch)(JNIEnv *e, jclass k, jboolean down, jint x, jint y) {
 }
 FN(void, fastForward)(JNIEnv *e, jclass k, jboolean on) { atomic_store(&fast, on); }
 FN(void, mute)(JNIEnv *e, jclass k, jboolean on) { atomic_store(&volume_off, on); }
-/* Pausing waits until the machine stands still and the save is on disk (at most a second). */
-FN(void, pause)(JNIEnv *e, jclass k, jboolean on) {
-    atomic_store(&paused, on);
-    for (int i = 0; on && i < 200 && g && atomic_load(&running) && !atomic_load(&parked); i++) usleep(5000);
+/* Fast forward's speed in percent (0: no limit) and whether it is silent; volume in percent; how much sound waits, in
+ * ms; how far back one can go, in seconds (0: not at all); how far the game's clock is ahead of the device's, in seconds. */
+FN(void, play)(JNIEnv *e, jclass k, jint speed, jboolean silent, jint percent, jint ms, jint back, jint shift) {
+    atomic_store(&ff_speed, speed < 0 ? 0 : speed); atomic_store(&ff_mute, silent);
+    atomic_store(&volume, (percent < 0 ? 0 : percent > 100 ? 100 : percent) * 256 / 100);
+    atomic_store(&delay, (ms < 20 ? 20 : ms > 200 ? 200 : ms) * 32768 / 1000);
+    atomic_store(&rewind_secs, back < 0 ? 0 : back > 600 ? 600 : back);
+    clock_shift = shift;
 }
+FN(void, rewind)(JNIEnv *e, jclass k, jboolean on) { atomic_store(&rewinding, on); }
+
+/* ---- with the machine standing still ----
+ * All called from the app's main thread, as is pause. */
+static int hold(void) {
+    int was = atomic_exchange(&paused, 1);
+    if (!was) for (int i = 0; i < 200 && atomic_load(&parked); i++) usleep(1000);        /* still leaving the last pause */
+    for (int i = 0; i < 400 && atomic_load(&running) && !atomic_load(&parked); i++) usleep(5000);
+    return was;
+}
+static void let_go(int was) { atomic_store(&paused, was); }
+static int still(void) { return g && atomic_load(&running) && atomic_load(&parked); }
+
+static const char *state_store(const char *path) {
+    char tmp[540];
+    u32 n = state_size(g); uLongf zn = compressBound(n);
+    u8 *raw = malloc(n), *z = malloc(zn + 8);
+    const char *bad = "there is not enough memory";
+    if (raw && z) {
+        state_write(g, raw);
+        memcpy(z, "TWS1", 4); memcpy(z + 4, &n, 4);
+        snprintf(tmp, sizeof tmp, "%s.tmp", path);
+        FILE *f = compress2(z + 8, &zn, raw, n, 1) == Z_OK ? fopen(tmp, "wb") : 0;
+        int ok = f && fwrite(z, 1, zn + 8, f) == zn + 8;
+        if (f && fclose(f)) ok = 0;
+        if (ok && !rename(tmp, path)) bad = 0;
+        else { remove(tmp); bad = "the file cannot be written"; }
+    }
+    free(raw); free(z);
+    return bad;
+}
+static const char *state_fetch(const char *path) {
+    u32 len = 0, n;
+    u8 *f = map_file(path, &len), *raw = 0;
+    if (!f) return "there is nothing saved here";
+    const char *bad = "the file is damaged";
+    if (len > 8 && !memcmp(f, "TWS1", 4)) {
+        memcpy(&n, f + 4, 4);
+        uLongf got = n;
+        if (n < 64u << 20 && (raw = malloc(n)) && uncompress(raw, &got, f + 8, len - 8) == Z_OK && got == n) {
+            int r = state_read(g, raw, n, 0);
+            bad = !r ? 0 : r == -2 ? "it belongs to another game" : "it was made by another version of TwinNative";
+        }
+    }
+    free(raw);
+    munmap(f, mapped(len));
+    return bad;
+}
+/* what: 0 writes a save state, 1 goes back to one, 2 starts the game again (its save stays), 3 sets the game's clock
+ * by the device's. Null, or what went wrong. */
+FN(jstring, state)(JNIEnv *e, jclass k, jint what, jstring jpath) {
+    char path[512];
+    copy(e, jpath, path, sizeof path);
+    int was = hold();
+    const char *bad = "the game is not running";
+    if (still()) bad = what == 0 ? state_store(path) : what == 1 ? state_fetch(path) : what == 2 ? (boot && !state_read(g, boot, boot_len, 1) ? 0 : "there was no memory for it") : 0;
+    if (still() && !bad && what >= 2) rtc_sync(g, clock_shift);
+    if (still()) save_flush(g);
+    let_go(was);
+    return bad ? (*e)->NewStringUTF(e, bad) : 0;
+}
+/* The codes that are on from now, one text each; how many could not be read. */
+FN(jint, cheats)(JNIEnv *e, jclass k, jobjectArray codes) {
+    int was = hold(), bad = 0, n = (*e)->GetArrayLength(e, codes);
+    if (!g || still()) {
+        cheat_clear(&cheats);
+        for (int i = 0; i < n; i++) {
+            jstring s = (*e)->GetObjectArrayElement(e, codes, i);
+            const char *c = (*e)->GetStringUTFChars(e, s, 0);
+            if (c) { bad += cheat_add(&cheats, c) < 0; (*e)->ReleaseStringUTFChars(e, s, c); }
+            (*e)->DeleteLocalRef(e, s);
+        }
+    }
+    let_go(was);
+    return bad;
+}
+/* Both screens as the DS has them, the top one first: 256 by 384 pixels, ARGB. */
+FN(void, shot)(JNIEnv *e, jclass k, jintArray out) {
+    pthread_mutex_lock(&frame_mu);
+    if ((*e)->GetArrayLength(e, out) >= 2 * SCREEN_W * SCREEN_H) (*e)->SetIntArrayRegion(e, out, 0, 2 * SCREEN_W * SCREEN_H, (const jint *)shown);
+    pthread_mutex_unlock(&frame_mu);
+}
+/* Pausing waits until the machine stands still and the save is on disk (at most a second). */
+FN(void, pause)(JNIEnv *e, jclass k, jboolean on) { if (on) hold(); else let_go(0); }
 FN(void, stop)(JNIEnv *e, jclass k) {
     if (!atomic_exchange(&running, 0)) return;
     pthread_mutex_lock(&frame_mu); pthread_cond_signal(&frame_cv); pthread_mutex_unlock(&frame_mu);

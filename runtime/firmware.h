@@ -21,6 +21,9 @@ typedef struct {
 /* Fills `image` (FW_SIZE bytes) with what a never-configured console holds. */
 void firmware_build(u8 *image);
 void firmware_init(struct Nds *s);
+/* TwinNative: the owner as games see it, before nds_direct_boot. Text in UTF-16 (at most 10 and 26 characters);
+ * colour 0-15; language 0 Japanese, 1 English, 2 French, 3 German, 4 Italian, 5 Spanish. */
+void firmware_owner(struct Nds *s, const u16 *name, int name_len, const u16 *message, int message_len, int colour, int language, int month, int day);
 /* One byte of an SPI transfer to the flash: `pos` counts bytes since chip select fell, `last`
  * is set when the transfer deselects the chip (where erases and the write enable latch end).
  * Returns the byte the chip answers. */

@@ -17,6 +17,8 @@ build/test_save: tests/test_save.c $(ALL) $(HDR) | build
 	$(CC) $(CFLAGS) -o $@ $< $(ALL) -lpthread -lm
 build/test_hires: tests/test_hires.c $(ALL) $(HDR) | build
 	$(CC) $(CFLAGS) -o $@ $< $(ALL) -lpthread -lm
+build/test_state: tests/test_state.c tests/a64sim.c $(ALL) $(HDR) | build
+	$(CC) $(CFLAGS) -o $@ $< tests/a64sim.c $(ALL) -lpthread -lm
 build/fuzz: tests/fuzz_rom.c tests/a64sim.c $(CORE) $(HDR) | build
 	$(CC) $(CFLAGS) -O1 -fsanitize=address,undefined -fno-sanitize=shift -o $@ $< tests/a64sim.c $(CORE)
 build/rom/test.nds: tests/rom/build.py $(wildcard tests/rom/*) | build
@@ -25,7 +27,7 @@ build:
 	mkdir -p build
 
 # clang, lld and llvm (for the test ROM and the encoding check), python3 with Pillow
-test: tools build/difftest build/test_overlay build/test_save build/test_hires build/fuzz build/rom/test.nds
+test: tools build/difftest build/test_overlay build/test_save build/test_hires build/test_state build/fuzz build/rom/test.nds
 	build/difftest $(CASES) 1
 	build/difftest 20000 2 build/code.bin && python3 tests/check_encoding.py build/code.bin
 	build/test_overlay build/rom/arm9.bin
@@ -33,6 +35,7 @@ test: tools build/difftest build/test_overlay build/test_save build/test_hires b
 	build/test_hires
 	ASAN_OPTIONS=detect_leaks=0 build/fuzz build/rom/test.nds 200 2>/dev/null
 	python3 tests/test_machine.py
+	build/test_state build/rom/test.nds build/rom/test.twp
 clean:
 	rm -rf build
 .PHONY: tools test clean

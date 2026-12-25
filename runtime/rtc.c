@@ -100,14 +100,16 @@ static void set_clock(Nds *s, int year, int month, int day, int wday, int hour, 
     r->tick = s->time;
 }
 
-static void clock_from_host(Nds *s) {
-    time_t now = time(0);
+static void clock_from_host(Nds *s, long shift) {
+    time_t now = time(0) + shift;
     struct tm tm;
     localtime_r(&now, &tm);
     int y = tm.tm_year - 100;               /* the RTC counts 2000-2099 */
     set_clock(s, y < 0 ? 0 : y % 100, tm.tm_mon + 1, tm.tm_mday, tm.tm_wday, tm.tm_hour, tm.tm_min,
               tm.tm_sec > 59 ? 59 : tm.tm_sec);
 }
+
+void rtc_sync(Nds *s, long shift) { clock_from_host(s, shift); }
 
 /* A reset (status 1 bit 0): the datasheet's state after initialization, which keeps the
  * 12/24-hour and general purpose bits written along with the reset. */
@@ -291,7 +293,7 @@ void rtc_line(Nds *s, u32 line) {
 void rtc_init(Nds *s) {
     Rtc *r = &s->rtc;
     memset(r, 0, sizeof *r);
-    clock_from_host(s);
+    clock_from_host(s, 0);
     r->stat1 = 2;                           /* 24-hour mode, the SDK's; no power-loss flags: a set clock */
     r->sio = 1;
 }
