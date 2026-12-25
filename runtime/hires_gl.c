@@ -42,15 +42,18 @@ GLFUNCS EGLFUNCS EXTFUNCS
 #undef X
 static void (*buffer_keep)(P), (*buffer_drop)(P);
 
-enum { T_TEX, T_PAL, T_COLOR, T_INFO, T_COLOR2, T_WITHOUT, T_OTHER, T_KIND, T_LINES, T_FB, T_SOFT, T_COPY, T_PIC0, T_PIC1, T_GLOW, T_GLOW2, NT };
+enum { T_TEX, T_PAL, T_COLOR, T_INFO, T_COLOR2, T_WITHOUT, T_OTHER, T_KIND, T_LINES, T_FB, T_SOFT, T_COPY, T_PIC0, T_PIC1, T_GLOW, T_GLOW2, T_SHEET, NT };
 #define NTARGET 16
+#define SHEET 2048
 #define NQ 64      /* time measurements under way: with too few, those of a chip that falls behind would be missed */
 struct Gl {
     P dpy, ctx, sur;
     char name[100];
     int straight, timer;                /* drawing into the display's buffers works; so do the timer queries */
-    GLuint layer, finish, compose, vao, none, vbo, t[NT], fbo, fbo2, fbocopy;
-    int at_layer[4], at_finish[4], at_compose[4];
+    struct { GLuint p; int at[3], bad; } layer[3];      /* for loose textures too; for those on the sheet only: as they are, or smoothed */
+    struct { int y, h, x; } shelf[SHEET / 8]; int shelves, full; u32 sheet, layers, cleared;
+    GLuint finish, compose, vao, none, vbo, t[NT], fbo, fbo2, fbocopy;
+    int at_finish[4], at_compose[4];
     int n, finished;                    /* the size the layer's textures have; the layer's colours are in T_COLOR2 */
     u32 texver[512], palver[128];
     int first;
@@ -82,11 +85,15 @@ static const char vs_all[] = HEAD "void main() { gl_Position = vec4(gl_VertexID 
     "uint x6(uint c) { return c == 0u ? 0u : c * 2u + 1u; }\nuvec3 rgb6(uint c) { return uvec3(x6(c & 31u), x6((c >> 5) & 31u), x6((c >> 10) & 31u)); }\n" \
     "float depth24(uint d) { d &= 0x7FFFu; return float(d * 0x200u + ((d + 1u) / 0x8000u) * 0x1FFu); }\n" \
     "const uint TRANS = 0x1000u, FOG = 0x2000u, EDGE = 0x4000u, STENCIL = 0x8000u;\n"
-static const char fs_layer[] = HEAD "#extension GL_EXT_shader_framebuffer_fetch : require\n" PREC
-    "in vec4 L0; in vec4 L1; in vec4 R0; in vec4 R1; flat in uvec4 poly; flat in uvec2 box; uniform ivec4 size; uniform int smoothing; uniform usampler2D tx, pl;\n"
+/* Three programs come from this. The chip runs a shader on fewer pixels at a time the more it might have to do, also when it doesn't. */
+#define LAYER_HEAD HEAD "#extension GL_EXT_shader_framebuffer_fetch : require\n"
+static const char *const layer_kind[3] = {LAYER_HEAD "#define LOOSE\n#define SMOOTHED\n", LAYER_HEAD, LAYER_HEAD "#define SMOOTHED\n"};
+static const char fs_layer[] = PREC
+    "in vec4 L0; in vec4 L1; in vec4 R0; in vec4 R1; flat in uvec4 poly; flat in uvec2 box; uniform ivec4 size; uniform int smoothing; uniform usampler2D tx, pl, sheet;\n"
     "layout(location=0) inout uvec4 C; layout(location=1) inout uvec4 D;\n" COMMON
     "uint T8(uint a) { return texelFetch(tx, ivec2(a & 1023u, (a >> 10) & 511u), 0).r; }\n"
     "uint P16(uint a) { a = (a >> 1) & 0xFFFFu; return texelFetch(pl, ivec2(a & 511u, a >> 9), 0).r; }\n"
+    "#ifdef LOOSE\n"
     "uint mix15(uint a, uint b, uint wa, uint wb, uint dv) { uint o = 0u; for (uint k = 0u; k < 15u; k += 5u) o |= ((((a >> k) & 31u) * wa + ((b >> k) & 31u) * wb) / dv) << k; return o; }\n"
     "uvec4 texel(uint tex, uint pltt, uint x, uint y) {\n"
     "    uint fmt = (tex >> 26) & 7u, sw = 8u << ((tex >> 20) & 7u), base = (tex & 0xFFFFu) * 8u, pb = pltt * (fmt == 2u ? 8u : 16u), i = y * sw + x, v; bool t0 = (tex & 0x20000000u) != 0u;\n"
@@ -108,18 +115,23 @@ static const char fs_layer[] = HEAD "#extension GL_EXT_shader_framebuffer_fetch 
     "    if (fmt == 2u) v = (T8(base + (i >> 2)) >> ((i & 3u) * 2u)) & 3u; else if (fmt == 3u) v = (T8(base + (i >> 1)) >> ((i & 1u) * 4u)) & 15u; else v = T8(base + i);\n"
     "    return v == 0u && t0 ? uvec4(0u) : uvec4(rgb6(P16(pb + v * 2u)), 31u);\n"
     "}\n"
+    "#endif\n"
     "uint along(int x, uint sz, bool rep, bool flip) { int n = int(sz); if (!rep) return uint(clamp(x, 0, n - 1)); if (!flip) return uint(x & (n - 1)); x &= 2 * n - 1; return uint(x < n ? x : 2 * n - 1 - x); }\n"
     "int near(int x, uint b) { return clamp(x, int(b << 16) >> 16, int(b) >> 16); }\n"
-    "uvec4 tap(ivec2 q) { uint tex = poly.y; return texel(tex, poly.z, along(q.x, 8u << ((tex >> 20) & 7u), (tex & 0x10000u) != 0u, (tex & 0x40000u) != 0u), along(q.y, 8u << ((tex >> 23) & 7u), (tex & 0x20000u) != 0u, (tex & 0x80000u) != 0u)); }\n"
+    "uvec4 tap(ivec2 q) {\n    uint tex = poly.y, z = poly.z; uvec2 p = uvec2(along(q.x, 8u << ((tex >> 20) & 7u), (tex & 0x10000u) != 0u, (tex & 0x40000u) != 0u), along(q.y, 8u << ((tex >> 23) & 7u), (tex & 0x20000u) != 0u, (tex & 0x80000u) != 0u));\n"
+    "#ifdef LOOSE\n    if ((z & 0x2000u) == 0u) return texel(tex, z & 0x1FFFu, p.x, p.y);\n#endif\n"
+    "    uint v = texelFetch(sheet, ivec2(p + (uvec2(z >> 14, z >> 22) & 255u) * 8u), 0).r; return uvec4(v & 63u, (v >> 6) & 63u, (v >> 12) & 63u, v >> 18);\n}\n"
+    "#ifdef SMOOTHED\n"
     "uvec4 hop(ivec2 q) { return tap(ivec2(near(q.x, box.x), near(q.y, box.y))); }\n"
     "float apart(uvec4 a, uvec4 b) { if ((a.a == 0u) != (b.a == 0u)) return 64.0; if (a.a == 0u) return 0.0; vec3 d = abs(vec3(a.rgb) - vec3(b.rgb)); return d.r * 0.6 + d.g + d.b * 0.4; }\n"
     /* Between the four texels around: see-through ones lend no colour, and a texture that knows only solid and see-through keeps to that. */
     "uvec4 smoothed(vec2 st, bool crisp, float px) {\n"
     "    vec2 u = st - 0.5, f = fract(u); ivec2 i = ivec2(floor(u)); vec2 e = crisp ? f * f * (3.0 - 2.0 * f) : f;\n"
     "    uvec4 T[4]; T[0] = hop(i); T[1] = hop(i + ivec2(1, 0)); T[2] = hop(i + ivec2(0, 1)); T[3] = hop(i + ivec2(1, 1));\n"
+    "    if (T[0] == T[1] && T[0] == T[2] && T[0] == T[3]) return T[0];\n"
     "    vec4 w = vec4((1.0 - e.x) * (1.0 - e.y), e.x * (1.0 - e.y), (1.0 - e.x) * e.y, e.x * e.y);\n"
     "    int m = (f.x < 0.5 ? 0 : 1) + (f.y < 0.5 ? 0 : 2); uvec4 own = T[m]; vec4 k = w;\n"
-    "    if (crisp) for (int j = 0; j < 4; j++) k[j] *= 1.0 / (1.0 + pow(apart(T[j], own) / 9.0, 4.0));\n"
+    "    if (crisp) for (int j = 0; j < 4; j++) { float q = apart(T[j], own) / 9.0; q *= q; k[j] /= 1.0 + q * q; }\n"
     "    float al = 0.0, sum = 0.0, all = 0.0; vec3 c = vec3(0.0);\n"
     "    for (int j = 0; j < 4; j++) { float a = float(T[j].a); al += w[j] * a; all += k[j] * a; c += vec3(T[j].rgb) * k[j] * a; }\n"
     "    c = all > 0.0 ? c / all : vec3(own.rgb);\n"
@@ -137,6 +149,7 @@ static const char fs_layer[] = HEAD "#extension GL_EXT_shader_framebuffer_fetch 
     "    uint fmt = (poly.y >> 26) & 7u, a = fmt == 1u || fmt == 6u ? uint(al + 0.5) : al >= 15.5 ? 31u : 0u;\n"
     "    return uvec4(min(uvec3(c + 0.5), uvec3(63u)), a);\n"
     "}\n"
+    "#endif\n"
     "uvec3 modulate(uvec3 t, uvec3 c) { return ((t + 1u) * (c + 1u) - 1u) >> 6; }\n"
     "void main() {\n"
     "    uint attr = poly.x, tex = poly.y, flags = poly.w, disp = uint(size.z), pa = D.y;\n"
@@ -158,7 +171,9 @@ static const char fs_layer[] = HEAD "#extension GL_EXT_shader_framebuffer_fetch 
     "    uint mode = (attr >> 4) & 3u, al = (flags & 1u) != 0u ? 31u : (attr >> 16) & 31u, id = (attr >> 24) & 63u;\n"
     "    if (mode == 2u) c = rgb6(R16(0x80u + 2u * (c.r >> 1)));\n"
     "    if ((flags & 16u) != 0u) {\n"
+    "#ifdef SMOOTHED\n"
     "        uvec4 T = smoothing != 0 && grain < 0.75 ? smoothed(st, smoothing == 2, clamp(grain * 0.7, 0.02, 0.5)) : tap(ivec2(floor(st)));\n"      /* smaller texels than that are not seen one by one */
+    "#else\n        uvec4 T = tap(ivec2(floor(st)));\n#endif\n"
     "        if (mode == 1u) { uint k = x6(T.a); if (T.a == 31u) c = T.rgb; else if (T.a != 0u) c = (T.rgb * k + c * (63u - k)) / 64u; }\n"
     "        else {\n"
     "            if (T.a == 0u) discard;\n"
@@ -311,6 +326,20 @@ static void upload(int i, int y, int w, int h, GLenum format, GLenum type, const
 
 static int is_there(const char *all, const char *name) { size_t n = strlen(name); for (const char *p = all; p && (p = strstr(p, name)); p += n) if (p[n] == ' ' || !p[n]) return 1; return 0; }
 
+static int layer_program(Gl *g, int k, char *why, u32 len) {
+    if (g->layer[k].p) return 1;
+    if (g->layer[k].bad) return 0;
+    char *src = malloc(strlen(layer_kind[k]) + sizeof fs_layer);
+    if (!src) return 0;
+    strcpy(src, layer_kind[k]); strcat(src, fs_layer);
+    GLuint p = g->layer[k].p = program(vs_layer, src, why, len);
+    free(src);
+    if (!p) { g->layer[k].bad = 1; fprintf(stderr, "graphics chip: layer %d: %s\n", k, why); return 0; }
+    glUseProgram(p); sampler(p, "tx", T_TEX); sampler(p, "pl", T_PAL); sampler(p, "sheet", T_SHEET);
+    static const char *const names[3] = {"size", "regs", "smoothing"};
+    for (int i = 0; i < 3; i++) g->layer[k].at[i] = glGetUniformLocation(p, names[i]);
+    return 1;
+}
 Gl *gl_create(char *why, u32 len) {
     void *h = dlopen("libEGL.so", RTLD_NOW);
     if (!h) h = dlopen("libEGL.so.1", RTLD_NOW);
@@ -355,15 +384,13 @@ Gl *gl_create(char *why, u32 len) {
     g->straight = ext && buffer_keep && buffer_drop && is_there(ee, "EGL_ANDROID_native_fence_sync") && is_there(ee, "EGL_ANDROID_get_native_client_buffer") && is_there(e, "GL_OES_EGL_image");
     g->timer = is_there(e, "GL_EXT_disjoint_timer_query");
 
-    if (!(g->layer = program(vs_layer, fs_layer, why, len)) || !(g->finish = program(vs_all, fs_finish, why, len)) || !(g->compose = program(vs_all, fs_compose, why, len))) { free(g); return 0; }
-    glUseProgram(g->layer); sampler(g->layer, "tx", T_TEX); sampler(g->layer, "pl", T_PAL);
-    g->at_layer[0] = glGetUniformLocation(g->layer, "size"); g->at_layer[1] = glGetUniformLocation(g->layer, "regs"); g->at_layer[2] = glGetUniformLocation(g->layer, "smoothing");
+    if (!layer_program(g, 0, why, len) || !layer_program(g, 1, why, len) || !(g->finish = program(vs_all, fs_finish, why, len)) || !(g->compose = program(vs_all, fs_compose, why, len))) { free(g); return 0; }
     glUseProgram(g->finish); sampler(g->finish, "cl", T_COLOR); sampler(g->finish, "nf", T_INFO);
     g->at_finish[0] = glGetUniformLocation(g->finish, "size"); g->at_finish[1] = glGetUniformLocation(g->finish, "regs");
     glUseProgram(g->compose); sampler(g->compose, "wo", T_WITHOUT); sampler(g->compose, "ot", T_OTHER); sampler(g->compose, "kn", T_KIND); sampler(g->compose, "ln", T_LINES); sampler(g->compose, "fb", T_FB); sampler(g->compose, "so", T_SOFT);
     g->at_compose[0] = glGetUniformLocation(g->compose, "size"); g->at_compose[1] = glGetUniformLocation(g->compose, "how"); g->at_compose[2] = glGetUniformLocation(g->compose, "cl");
     glPixelStorei(0x0CF5, 1);
-    storage(g, T_TEX, R8UI, 1024, 512); storage(g, T_PAL, R16UI, 512, 128);
+    storage(g, T_TEX, R8UI, 1024, 512); storage(g, T_PAL, R16UI, 512, 128); storage(g, T_SHEET, 0x8236, SHEET, SHEET); g->sheet = 1;
     storage(g, T_WITHOUT, R16UI, 256, 192); storage(g, T_OTHER, R16UI, 256, 192); storage(g, T_KIND, RGBA8UI, 256, 192);
     storage(g, T_LINES, RGBA8UI, 2, 192); storage(g, T_FB, RGBA8UI, 256, 384); storage(g, T_SOFT, RGBA8UI, 1024, 1536);
     glGenFramebuffers(1, &g->fbo); glGenFramebuffers(1, &g->fbo2); glGenFramebuffers(1, &g->fbocopy); glGenFramebuffers(2, g->fbopic); glGenFramebuffers(2, g->fboglow);
@@ -412,6 +439,34 @@ static void pages(int t, u32 *have, const u32 *ver, u32 n, int all, const u8 *me
     }
 }
 
+int gl_no_sheet;
+/* Shelves as high as what stands on them: sizes are powers of two, so little is lost. */
+u32 gl_texture(Gl *g, const u32 *px, int w, int h, u32 place) {
+    int x = 0, y = 0;
+    if (gl_no_sheet) return 0;
+    if (place) { x = (int)(place >> 1 & 255) * 8; y = (int)(place >> 9 & 255) * 8; }
+    else {
+        int k = 0, top = g->shelves ? g->shelf[g->shelves - 1].y + g->shelf[g->shelves - 1].h : 0;
+        while (k < g->shelves && (g->shelf[k].h != h || g->shelf[k].x + w > SHEET)) k++;
+        if (k == g->shelves) {
+            if (top + h > SHEET) { g->full = 1; return 0; }
+            g->shelf[k].y = top; g->shelf[k].h = h; g->shelf[k].x = 0; g->shelves++;
+        }
+        x = g->shelf[k].x; y = g->shelf[k].y; g->shelf[k].x += w;
+        place = 1u | (u32)x / 8 << 1 | (u32)y / 8 << 9;
+    }
+    glActiveTexture(0x84C0 + T_SHEET);
+    glTexSubImage2D(0x0DE1, 0, x, y, w, h, 0x8D94, 0x1405, px);
+    return place;
+}
+u32 gl_sheet(Gl *g) {
+    static int was;
+    if (was != gl_no_sheet) { was = gl_no_sheet; g->full = 1; g->cleared = g->layers - 60; }
+    g->layers++;
+    if (g->full && g->layers - g->cleared > 60) { g->shelves = g->full = 0; g->sheet++; g->cleared = g->layers; }      /* not each time, should one scene have more than fits */
+    return g->sheet;
+}
+
 int gl_layer(Gl *g, const GlState *s, const GlVertex *v, u32 n) {
     static const GLenum both[2] = {0x8CE0, 0x8CE1};
     int w = 256 * s->n, h = 192 * s->n, more = (s->disp3d & 0xA0) != 0;
@@ -432,8 +487,10 @@ int gl_layer(Gl *g, const GlState *s, const GlVertex *v, u32 n) {
     u32 regs[64];
     memcpy(regs, s->regs, 256);
     glViewport(0, 0, w, h);
-    glUseProgram(g->layer);
-    glUniform4i(g->at_layer[0], w, h, (int)s->disp3d, s->n); glUniform4uiv(g->at_layer[1], 16, regs); glUniform1i(g->at_layer[2], s->textures);
+    int k = s->loose ? 0 : s->textures ? 2 : 1;
+    if (!layer_program(g, k, g->fault, sizeof g->fault)) k = 0;
+    glUseProgram(g->layer[k].p);
+    glUniform4i(g->layer[k].at[0], w, h, (int)s->disp3d, s->n); glUniform4uiv(g->layer[k].at[1], 16, regs); glUniform1i(g->layer[k].at[2], s->textures);
     glBindFramebuffer(0x8D40, g->fbo);
     glInvalidateFramebuffer(0x8D40, 2, both);
     glBindVertexArray(g->vao); glBindBuffer(0x8892, g->vbo);

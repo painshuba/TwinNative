@@ -54,7 +54,7 @@ typedef struct {
     u8 tex[TEXSZ + 4], pal[PALSZ + 4];
 } Shot;
 
-typedef struct { u32 key[3]; u32 sum; u32 *px; u32 bytes, used; int sw, sh; } Tex;     /* sw, sh: log2 of the stored size */
+typedef struct { u32 key[3]; u32 sum, psum, span; u32 *px; u32 bytes, used, place, sheet; int sw, sh, stale; } Tex;     /* sw, sh: log2 of the stored size */
 #define NTEX 1024
 #define TEX_BUDGET (96u << 20)
 
@@ -88,6 +88,7 @@ struct Hires {
     /* the drawing thread only */
     Pool pool;
     Tex t[NTEX]; u32 tex_bytes, tick;
+    u32 sheet; int loose;                /* the chip's texture sheet the places are on; one has none */
     RP *rp; u32 nrp, crp; u64 *order; u32 corder;
     u32 *color, *pattr; float *depth;
     u32 *out[2], *soft[2], *half;
@@ -288,9 +289,9 @@ static const Tex *texture(Hires *h, const Shot *s, u32 tex, u32 pltt) {
     static const u16 pn[8] = {0, 64, 8, 32, 512, 0, 16, 0};
     int fx = (tex >> 16 & 1) && (tex >> 18 & 1), fy = (tex >> 17 & 1) && (tex >> 19 & 1);
     u32 key[3] = {(tex & 0x3FF0FFFF) | (u32)fx << 30 | (u32)fy << 31, pltt, 1};
-    u32 len = sw * sh * bpp[fmt] / 8, sum = sum_pages(s->texver, TEXPG, base, len, 2166136261u);
-    sum = fmt == 5 ? sum_pages(s->palver, PALPG, 0, PALSZ, sum_pages(s->texver, TEXPG, 0x20000 + (base >> 18 & 1 ? 0x10000 : 0) + ((base & 0x1FFFF) >> 1), len / 2, sum))
-                   : sum_pages(s->palver, PALPG, pb, pn[fmt], sum);
+    u32 len = sw * sh * bpp[fmt] / 8, sum = sum_pages(s->texver, TEXPG, base, len, 2166136261u), psum;
+    u32 list = 0x20000 + (base >> 18 & 1 ? 0x10000 : 0) + ((base & 0x1FFFF) >> 1), span = pn[fmt];       /* list: a compressed texture's palette for each 4x4 block */
+    if (fmt == 5) sum = sum_pages(s->texver, TEXPG, list, len / 2, sum);
     u32 at = (key[0] * 2654435761u ^ key[1] * 40503u) >> 22;
     Tex *t = 0, *old = 0;
     for (u32 i = 0; i < 8; i++) {
@@ -298,7 +299,9 @@ static const Tex *texture(Hires *h, const Shot *s, u32 tex, u32 pltt) {
         if (k->px && !memcmp(k->key, key, sizeof key)) { t = k; break; }
         if (!old || !k->px || (old->px && k->used < old->used)) old = k;
     }
-    if (t && t->sum == sum) { t->used = h->tick; return t; }
+    if (t && t->sum == sum && t->psum == sum_pages(s->palver, PALPG, pb, t->span, 1)) { t->used = h->tick; return t; }
+    if (fmt == 5) for (u32 k = 0; k < len / 2; k += 2) { u32 end = ((T8(list + k) | (u32)T8(list + k + 1) << 8) & 0x3FFF) * 4 + 8; if (end > span) span = end; }      /* only what it uses: others' colours move */
+    psum = sum_pages(s->palver, PALPG, pb, span < PALSZ ? span : PALSZ, 1);
     if (!t) t = old;
     if (t->px && t->used == h->tick && memcmp(t->key, key, sizeof key)) return 0;       /* eight textures of one frame in one spot: this one goes without */
     u32 dw = sw << fx, dh = sh << fy, bytes = dw * dh * 4;
@@ -308,8 +311,9 @@ static const Tex *texture(Hires *h, const Shot *s, u32 tex, u32 pltt) {
         if (!t->px) return 0;
         t->bytes = bytes; h->tex_bytes += bytes;
     }
+    if (memcmp(t->key, key, sizeof key)) t->place = 0;
     memcpy(t->key, key, sizeof key);
-    t->sum = sum; t->used = h->tick; t->sw = (int)lw + fx; t->sh = (int)lh + fy;
+    t->stale = 1; t->psum = psum; t->span = span < PALSZ ? span : PALSZ; t->sum = sum; t->used = h->tick; t->sw = (int)lw + fx; t->sh = (int)lh + fy;
     int tr = tex >> 29 & 1;
     for (u32 y = 0; y < sh; y++) {
         u32 *d = t->px + y * dw;
@@ -318,6 +322,15 @@ static const Tex *texture(Hires *h, const Shot *s, u32 tex, u32 pltt) {
         if (fy) memcpy(t->px + (dh - 1 - y) * dw, d, dw * 4);
     }
     return t;
+}
+/* the texture's place on the graphics chip's sheet, for a vertex; mirroring is left to the shader */
+static u32 placed(Hires *h, const Shot *s, u32 tex, u32 pltt) {
+    Tex *t = (Tex *)texture(h, s, tex & ~0xF0000u, pltt);
+    if (!t) { h->loose = 1; return 0; }
+    if (t->sheet != h->sheet) { t->place = 0; t->sheet = h->sheet; }
+    if (!t->place || t->stale) { t->place = gl_texture(h->gl, t->px, 1 << t->sw, 1 << t->sh, t->place); t->stale = 0; }
+    if (!t->place) h->loose = 1;
+    return t->place;
 }
 static void trim(Hires *h) {
     if (h->tex_bytes <= TEX_BUDGET) return;
@@ -431,6 +444,7 @@ static void box(const HPoly *p, u32 *o) {
 
 static void prepare(Hires *h, const Shot *s, const Geo *a, const Geo *b, float t, int n, int gpu) {
     h->nrp = 0;
+    if (gpu) { h->sheet = gl_sheet(h->gl); h->loose = 0; }
     u32 no = 0;
     int wbuf = a->swap >> 1 & 1;
     for (u32 i = 0; i < a->n; i++) {
@@ -456,7 +470,7 @@ static void prepare(Hires *h, const Shot *s, const Geo *a, const Geo *b, float t
         r.attr = attr; r.alpha = attr >> 16 & 31; r.id = attr >> 24 & 63; r.mode = attr >> 4 & 3; r.wire = !r.alpha;
         r.mask = r.mode == 3 && !r.id; r.wbuf = wbuf;
         r.edge = (s->disp3d >> 5 & 1) && (r.alpha == 31 || r.wire);
-        if ((s->disp3d & 1) && (p->tex >> 26 & 7) && gpu) { static const u32 some; r.tex = &some; r.rtex = p->tex; r.rpltt = p->pltt; box(p, r.box); }
+        if ((s->disp3d & 1) && (p->tex >> 26 & 7) && gpu) { static const u32 some; r.tex = &some; r.rtex = p->tex; r.rpltt = (p->pltt & 0x1FFF) | placed(h, s, p->tex, p->pltt) << 13; box(p, r.box); }
         else if ((s->disp3d & 1) && (p->tex >> 26 & 7)) {
             const Tex *x = texture(h, s, p->tex, p->pltt);
             if (!x) continue;
@@ -851,7 +865,7 @@ static int chip(Hires *h, const Job *J, const Shot *S) {
         for (int k = 1; k + 1 < P->n; k++)
             for (int j = 0; j < 3; j++) { const RV *c = &P->v[j ? k + j - 1 : 0]; b.x = c->x; b.y = c->y; values(c, b.l); memcpy(b.r, b.l, sizeof b.r); b.r[7] = b.l[7] = 0; h->gv[n++] = b; }
     }
-    GlState s = {J->n, J->textures, S->disp3d, S->regs, S->tex, S->pal, S->texver, S->palver};
+    GlState s = {J->n, J->textures, h->loose, S->disp3d, S->regs, S->tex, S->pal, S->texver, S->palver};
     return gl_layer(h->gl, &s, h->gv, n);
 }
 static int chip_there(Hires *h) {

@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <time.h>
 #include "../runtime/nds.h"
+#include "../runtime/hires_gl.h"
 static Nds *s; static Hires *h; static s64 due = 1000000000;
 #define FR 16715114LL
 static void io32(u32 o, u32 v) { if (!gpu3d_io_write(s, 0, o, 4, v)) memcpy(&s->io[0][o], &v, 4); }
@@ -127,6 +128,9 @@ int main(int argc, char **argv) {
             double all = 0, worst = 0; int at = 0, n = 0, drawn = 0;
             for (int q = 0; q < 160 && !bad; q++) {
                 static const u32 sets[8] = {0x01, 0x09, 0x0D, 0x0B, 0x29, 0x89, 0x4009, 0xF9}; u32 disp = sets[q & 7];
+                gl_no_sheet = q >> 3 & 1;        /* unpacked by the shader itself, which knows of no textures kept from before */
+                /* half of the textures stay the same ones from scene to scene, while their colours, or their texels, change */
+                if (q & 2) { u32 at = RND(4), o = RND(0x1F000); for (u32 k = 0; k < 0x1000; k++) vram_texslot[at][o + k] ^= 0x55; } else for (u32 k = 0; k < 0x4000; k++) if (vram_texpal[0]) vram_texpal[0][k] ^= 0x2D;
                 io16(0x60, disp); io16(0x340, RND(20)); io32(0x350, RND(2) ? 0x3F1F0000 | RND(0x8000) : 0x3F000000); io16(0x356, RND(0x10000));
                 for (int i = 0; i < 32; i++) io16(0x380 + 2 * (u32)i, RND(0x8000));
                 for (int f = 0; f < 3; f++) {
@@ -134,7 +138,9 @@ int main(int argc, char **argv) {
                     u32 hold = x; if (f) x = hold;
                     for (int k = 0; k < 24; k++) {
                         u32 mode = RND(4), id = RND(5) * 9, a = RND(3) ? 31 : RND(32), fmt = (u32)(q / 8 + k) % 8, ls = RND(4), lt = RND(4);
-                        gx(0x2A, RND(0x10000) | (u32)RND(16) << 16 | ls << 20 | lt << 23 | fmt << 26 | (u32)RND(2) << 29); gx(0x2B, RND(0x200));
+                        u32 look = RND(0x10000) | (u32)RND(16) << 16 | ls << 20 | lt << 23 | fmt << 26 | (u32)RND(2) << 29, pl = RND(0x200);
+                        if (k & 1) { look = (u32)k * 2711 | (u32)(k & 3) << 20 | (u32)(k >> 1 & 3) << 23 | (u32)(1 + k / 2 % 7) << 26 | (look & 0xF0000); pl = (u32)k * 5; }
+                        gx(0x2A, look); gx(0x2B, pl);
                         gx(0x29, 0xC0 | mode << 4 | a << 16 | id << 24 | (u32)RND(2) << 11 | (u32)(RND(6) == 0) << 14 | (u32)RND(2) << 15); gx(0x40, 1);
                         double cx = (int)RND(400) / 100.0 - 2, cy = (int)RND(300) / 100.0 - 1.5, cz = -2.5 - (int)RND(400) / 100.0, r = .4 + (int)RND(120) / 100.0, tilt = (int)RND(100) / 100.0 - .5;
                         for (int i = 0; i < 4; i++) { int l = i == 0 || i == 3, b = i < 2; gx(0x20, RND(0x8000)); uv(l ? -20 : 60, b ? 70 : -10); vtx(cx + (l ? -r : r), cy + (b ? -r : r), cz + (l ? tilt : -tilt)); }
@@ -150,6 +156,7 @@ int main(int argc, char **argv) {
                 int off = 0, some = 0; for (int i = 0; i < w * hh; i++) { u32 g = gpu[i], v = (g & 0xFF) << 16 | (g & 0xFF00) | (g >> 16 & 0xFF); off += far_off(v, cpu[i], 4); some += cpu[i] != cpu[0]; gpu[i] = v; }
                 double d = 100.0 * off / (w * hh); all += d; n++; drawn += some > w * hh / 4; if (d > worst) { worst = d; at = q; if (dir) { ppm(dir, "random_gpu", (HiresImage){gpu, mm}); ppm(dir, "random_cpu", (HiresImage){cpu, mm}); } }
             }
+            gl_no_sheet = 0;
             int ok = n > 100 && drawn > n * 3 / 4 && all / n < 1.0 && worst < 5.0; bad |= !ok;
             printf("%s %d random scenes: %.3f%% of pixels differ, at most %.2f%% (scene %d, 3D control %d)%s\n", ok ? "  ok  " : "FAILED", n, n ? all / n : 0, worst, at, at & 7, part);
             memcpy(s->vramcnt, keep, 4); memcpy(s->vram, old, sizeof old); nds_remap(s); io32(0x350, 0x3F000000); io16(0x354, 0x7FFF); io16(0x340, 0);
