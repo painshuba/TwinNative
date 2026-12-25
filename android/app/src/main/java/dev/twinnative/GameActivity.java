@@ -98,6 +98,7 @@ public final class GameActivity extends Activity implements DisplayManager.Displ
         over.setVisibility(View.GONE);
         root.addView(over, new FrameLayout.LayoutParams(-1, -1));
         setContentView(root);
+        getWindow().getDecorView().requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_JOYSTICK);       // the stick and some D-pads: at once, as for touches
         root.post(this::hideBars);
         status.setText("Compiling " + title + "…");
         readKeys();

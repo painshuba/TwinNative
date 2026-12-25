@@ -56,6 +56,31 @@ int main(int argc, char **argv) {
         int same = 1; for (int k = i; k < N && k < i + 25; k++) same &= frame(s, k) == want[k];
         need(same, "the same frames follow a loaded state");
     }
+    /* a frame may start at any line: the app's start at 192, where games look at the buttons */
+    {
+        Nds *a = boot(), *b = boot(); int same = 1; u8 *st = malloc(state_size(a)); u32 sl = 0;
+        a->keys = b->keys = 0;
+        for (int i = 0; i < 80; i++) { nds_run_frame(a); nds_run_to(b, 192); same &= !memcmp(a->fb, b->fb, sizeof a->fb); if (i < 79) nds_run_to(b, 0); }
+        need(same, "the same pictures, whichever line a frame starts at");
+        /* a press: how many rounds until it shows */
+        int took[2];
+        for (int late = 0; late < 2; late++) {      /* 0: rounds from line 192, 1: from line 0 */
+            Nds *u = boot(), *v = boot(); int stop = late ? 0 : 192; took[late] = 0;
+            nds_run_to(u, stop); nds_run_to(v, stop);
+            for (int i = 0; i < 40; i++) { nds_run_to(u, stop); nds_run_to(v, stop); }
+            u->keys = 1 << 4;
+            for (int i = 1; i < 6 && !took[late]; i++) { nds_run_to(u, stop); nds_run_to(v, stop); if (memcmp(u->fb, v->fb, sizeof u->fb)) took[late] = i; }
+        }
+        printf("       a press shows after %d round from line 192, %d from line 0\n", took[0], took[1]);
+        need(took[0] == 1 && took[1] == 2, "a press shows in the picture made right after it");
+        sl = state_write(b, st); for (int i = 0; i < 5; i++) nds_run_to(b, 192);
+        Nds *c = boot(); need(state_read(c, st, sl, 0) == 0 && c->vcount == 191, "a state from line 192 loads and knows where it stood");
+        for (int i = 0; i < 5; i++) nds_run_to(c, 192);
+        need(!memcmp(b->fb, c->fb, sizeof b->fb) && !memcmp(b->ram, c->ram, 0x400000) && b->time == c->time, "and goes on from there");
+        /* the clock goes with the player's time where the machine goes with the display */
+        rtc_hold(b, 0); u64 t0 = b->time - b->rtc.tick; int held = rtc_hold(b, 1000); need(held && b->time - b->rtc.tick == t0 - 1000 && rtc_hold(b, -1000) && b->time - b->rtc.tick == t0 && !rtc_hold(b, 40000000), "the clock can be held");
+        free(st);
+    }
     Nds *t = boot();
     for (int i = 0; i < 7; i++) frame(t, i + 40);
     need(state_read(t, at[50], len[50], 0) == 0, "a state loads into another machine");

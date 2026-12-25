@@ -156,9 +156,8 @@ static void pages(u8 *mine, u32 *ver, u32 *v, const u8 *src, u32 off, u32 len) {
     }
 }
 
-void hires_frame(Nds *s, int drawn) {
+void hires_shown(Nds *s) {
     Hires *h = s->hi;
-    Gpu3d *G = &s->g3d;
     Shot *c = h->cur;
     if (c) {
         memcpy(c->fb, s->fb, sizeof c->fb);
@@ -173,8 +172,14 @@ void hires_frame(Nds *s, int drawn) {
         if (__builtin_popcount(h->flips & 0xFF) >= 2) { memset(c->lines, 0, sizeof c->lines); c->has3d = 0; }
     }
     pthread_mutex_lock(&h->mu);
-    h->ahead = 0;
+    h->ahead = 0; h->cur = 0;
     if (c) { c->frame = h->cur_frame; h->frame = h->cur_frame; }
+    pthread_mutex_unlock(&h->mu);
+}
+void hires_frame(Nds *s, int drawn) {
+    Hires *h = s->hi;
+    Gpu3d *G = &s->g3d;
+    pthread_mutex_lock(&h->mu);
     u32 next = ++h->cur_frame;
     Shot *n = h->shot[next % NSHOT];
     h->cur = s->skip_next || (h->rd_frame && n->frame == h->rd_frame) ? 0 : n;

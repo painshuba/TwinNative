@@ -27,7 +27,7 @@ typedef struct {
 /* Both NULL when there is no memory. The machine's thread: */
 Hires *hires_create(int threads);
 void hires_attach(struct Nds *s, Hires *h);     /* from the next frame on; NULL stops it */
-void hires_time(Hires *h, s64 frame_end_ns);    /* before each nds_run_frame: when that frame is due */
+void hires_time(Hires *h, s64 frame_end_ns);    /* before the lines of a picture: when it is due */
 
 /* One other thread. Draws the picture for the moment `now` (without smooth: the latest frame) for the top and
  * bottom screen; the pixels stay valid until the next call. 0 when it would be the last one again. */
@@ -61,7 +61,8 @@ void hires_info(Hires *h, int *fps3d, int *matched_pct);
 typedef struct { s32 x, y, z, w, s, t; u8 r, g, b; } HiVertex;
 void hires_polygon(Hires *h, const HiVertex *v, int n, u32 id, u32 attr, u32 tex, u32 pltt, u32 viewport, int shown);
 void hires_swap(struct Nds *s, u32 swap_bits);  /* the list goes to the renderer */
-void hires_frame(struct Nds *s, int drawn);     /* line 262: the frame is complete, and the next one's 3D state is known */
+void hires_shown(struct Nds *s);                /* line 191: the picture is complete */
+void hires_frame(struct Nds *s, int drawn);     /* line 262: the next one's 3D state is known */
 /* What the 2D engine found for a line with the 3D layer: per pixel */
 enum { HK_FINAL, HK_FRONT, HK_ALPHA, HK_UP, HK_DOWN, HK_BEHIND, HK_OVER };
 typedef struct {

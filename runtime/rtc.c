@@ -110,6 +110,13 @@ static void clock_from_host(Nds *s, long shift) {
 }
 
 void rtc_sync(Nds *s, long shift) { clock_from_host(s, shift); }
+int rtc_hold(Nds *s, s64 cycles) {
+    Rtc *r = &s->rtc;
+    sync(s);
+    if (cycles >= RTC_HZ || cycles <= -(s64)RTC_HZ || s->time < r->tick || (s64)(s->time - r->tick) < cycles || (s64)r->tick < -cycles) return 0;
+    r->tick += (u64)cycles;
+    return 1;
+}
 
 /* A reset (status 1 bit 0): the datasheet's state after initialization, which keeps the
  * 12/24-hour and general purpose bits written along with the reset. */

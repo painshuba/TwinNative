@@ -416,7 +416,20 @@ static void compose_line(Nds *s, int engine, int line, u16 *line_px) {
         for (int i = 0; i < 4; i++) if (en[i] && bgprio[i] == pr) { seq_id[nseq] = i; seq_pr[nseq++] = pr; }
     }
     HiLine hl;
-    if (is3d && s->hi && hires_line(s->hi, line, &hl)) {
+    int noted = is3d && s->hi && hires_line(s->hi, line, &hl), simple = !winen && effect == 0 && !any_semi;
+    if (noted && simple) {
+        /* the same as below where nothing blends: a pass for each layer, back to front */
+        for (int x = 0; x < SCREEN_W; x++) hl.without[x] = backdrop & 0x7FFF;
+        memset(hl.kind, HK_FRONT, SCREEN_W); memset(hl.ea, 0, SCREEN_W); memset(hl.eb, 0, SCREEN_W); memset(hl.other, 0, SCREEN_W * 2);
+        int at3d = 0;
+        while (seq_id[at3d] != 0) at3d++;
+        for (int k = nseq - 1; k >= 0; k--) {
+            int id = seq_id[k];
+            u8 kind = k < at3d ? HK_FINAL : HK_FRONT, pr = (u8)seq_pr[k];
+            if (id == 4) { for (int x = 0; x < SCREEN_W; x++) if ((obj.col[x] & 0x8000) && obj.prio[x] == pr) { hl.without[x] = obj.col[x] & 0x7FFF; hl.kind[x] = kind; } }
+            else if (id) { const u16 *px = bgs[id].px; for (int x = 0; x < SCREEN_W; x++) if (px[x] & 0x8000) { hl.without[x] = px[x] & 0x7FFF; hl.kind[x] = kind; } }
+        }
+    } else if (noted) {
         /* for the high resolution picture: the pixel without the 3D layer, and what a 3D pixel there does */
         for (int x = 0; x < SCREEN_W; x++) {
             u8 m = wmask[x];
@@ -458,7 +471,7 @@ static void compose_line(Nds *s, int engine, int line, u16 *line_px) {
     }
     /* the layer behind the first is only looked at when a blend can use it */
     int need2 = effect == 1 || any_semi;
-    if (!winen && effect == 0 && !any_semi) {
+    if (simple) {
         /* nothing but the front-most opaque layer shows: paint the layers back to front, a plain pass each */
         for (int x = 0; x < SCREEN_W; x++) line_px[x] = backdrop & 0x7FFF;
         for (int k = nseq - 1; k >= 0; k--) {

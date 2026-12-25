@@ -723,6 +723,7 @@ Nds *nds_create(const u8 *rom, u32 rom_size) {
     s->vram = calloc(1, 0xA4000);
     s->rom = rom; s->rom_size = rom_size;
     s->chip_id = 0x00001FC2;
+    s->vcount = 262;                            /* line 0 is next */
     for (int k = 0; k < 2; k++) {
         Cpu *c = k ? &s->arm7 : &s->arm9;
         dsr_reset(c, k ? 4 : 5, 0);
@@ -820,8 +821,11 @@ static void line_start(Nds *s, u32 line) {
     }
 }
 
-void nds_run_frame(Nds *s) {
-    for (u32 line = 0; line < 263; line++) {
+/* It rests between two lines, so where it stands is after vcount's, also in a save state. */
+void nds_run_to(Nds *s, u32 stop) {
+    u32 line;
+    do {
+        line = (s->vcount + 1u) % 263;
         line_start(s, line);
         run_cycles(s, 1536);
         if (line < 192) {
@@ -838,12 +842,14 @@ void nds_run_frame(Nds *s) {
         s->dispstat[0] &= ~2; s->dispstat[1] &= ~2;
         sound_line(s, line);
         gpu3d_line(s, line);
+        if (line == 191 && s->hi) hires_shown(s);
         if (line == 262 && s->hi) {
             u32 dispcnt;
             memcpy(&dispcnt, s->io[0], 4);
             hires_frame(s, (dispcnt & 8) && (s->powcnt1 & 8));
         }
         rtc_line(s, line);
-    }
-    s->frame++;
+        if (line == 262) s->frame++;
+    } while ((line + 1) % 263 != stop);
 }
+void nds_run_frame(Nds *s) { nds_run_to(s, 0); }

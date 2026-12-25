@@ -108,6 +108,10 @@ with `at(uv)` for the picture, `from` for its size in pixels, `to` for the displ
 ## On the AYN Thor
 
 - The bottom screen goes only to the handheld's own second display, never to a TV or a screen recording.
+- A round of the machine begins where games read the buttons and the touch screen (line 192, when the DS has shown a picture) and ends when the next picture is
+  complete, so a press shows in the first picture it can change.
+- The machine goes with the display's refresh: a DS makes 59.83 pictures a second, a display 60, and by itself the wait for the next refresh would go up and down
+  every six seconds. Games then run 0.3% fast, which the sound and the game's clock make up for. Without a steady 60 (or 120) Hz it keeps the DS's own pace.
 - Pictures go straight to each display, and a newer one replaces one still waiting (`direct.h`). In Android's usual queue every picture is shown in turn, and on the lower
   display, which refreshes no faster than the DS draws, what once waits keeps waiting. **Quick pictures** in the graphics settings turns this off. "Show speed: Everything" shows
   how old the buttons are when each display takes the picture made from them.

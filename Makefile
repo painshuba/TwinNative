@@ -1,6 +1,6 @@
 # Tests and command-line tools for a PC (Linux). The app itself is built from android/ (see README.md).
 CC = cc
-CFLAGS = -O2 -g -std=gnu11 -w
+CFLAGS = -O3 -g -std=gnu11 -w
 CORE = $(wildcard aot/*.c) runtime/interp.c runtime/cpu.c
 ALL = $(wildcard aot/*.c runtime/*.c)
 HDR = $(wildcard aot/*.h runtime/*.h tests/*.h)

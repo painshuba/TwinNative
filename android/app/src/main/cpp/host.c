@@ -13,6 +13,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <jni.h>
 #include <pthread.h>
 #include <sched.h>
@@ -20,6 +21,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -68,6 +70,7 @@ static atomic_int rewinding, rewind_secs;
 static long clock_shift;                    /* seconds the game's clock is ahead of the device's */
 static u8 *boot; static u32 boot_len;       /* the machine as the game first starts: for a reset */
 static Cheats cheats;                       /* changed while the machine stands still */
+static atomic_int pace_ppm;                 /* how much slower than a DS the machine runs, in millionths, to go with the display */
 static atomic_int fps10, load10;            /* frames per second and share of the frame time used, times 10 */
 
 /* ---- sound: a ring from the machine to AAudio, 32768 Hz to 48000 Hz ---- */
@@ -129,7 +132,7 @@ static aaudio_data_callback_result_t audio_cb(AAudioStream *st, void *user, void
     /* the display and sound clocks drift apart: play up to 0.5% faster or slower to keep `delay` waiting */
     double wait = atomic_load(&delay), drift = ((double)have - wait) / wait * 0.005;
     drift = drift > 0.005 ? 0.005 : drift < -0.005 ? -0.005 : drift;
-    double step = 32768.0 / AAudioStream_getSampleRate(st) * (1.0 + drift);
+    double step = 32768.0 / AAudioStream_getSampleRate(st) * (1.0 + drift) * (1.0 - atomic_load(&pace_ppm) * 1e-6);
     int vol = atomic_load(&volume_off) || atomic_load(&rewinding) || (atomic_load(&fast) && atomic_load(&ff_mute)) ? 0 : atomic_load(&volume);
     for (int32_t i = 0; i < n; i++) {
         for (rpos += step; rpos >= 1.0 && have; rpos -= 1.0, have--, r++) { last[0] = ring[r % RING][0]; last[1] = ring[r % RING][1]; }
@@ -165,6 +168,7 @@ static void audio_open(void) {
     AAudioStream_requestStart(stream);
 }
 
+static s64 now_ns(void);
 #include "direct.h"
 
 /* ---- the screens ---- */
@@ -175,7 +179,8 @@ static pthread_mutex_t win_mu = PTHREAD_MUTEX_INITIALIZER, frame_mu = PTHREAD_MU
 static pthread_cond_t frame_cv = PTHREAD_COND_INITIALIZER;
 static struct { ANativeWindow *w; Direct *d; int size, hz, rate, dirty; s64 posted; } win[2];      /* size: enlargement its buffers have; hz: the most its display can show */
 static u32 shown[2][SCREEN_W * SCREEN_H];
-static u32 frame_no;
+static u32 frame_no, ahead_no;              /* the next picture's 3D layer is known, its 2D not yet */
+static int wake_fd = -1; static atomic_int wake_wanted;     /* the drawing thread waits for the display, but has a screen that needs not */
 static s64 frame_born;                      /* when the buttons and the touch were read for the frame in `shown` */
 static atomic_int opt_direct = 1;
 
@@ -234,7 +239,7 @@ static void fill(int i, HiresImage img, u32 *px, int stride, int size, int fx, i
     else paint(px, stride, img.px, img.scale, size, atomic_load(&opt_filter), atomic_load(&opt_colours));
 }
 /* 0 when no picture was free: the next one goes instead */
-static int blit(int i, HiresImage img, float rate, s64 born) {
+static int blit(int i, HiresImage img, float rate, s64 born, int prompt) {
     ANativeWindow *w = win[i].w;
     Hires *hi = atomic_load(&hires);
     int fx = atomic_load(&opt_effect), where = atomic_load(&opt_where), vw = ANativeWindow_getWidth(w), vh = ANativeWindow_getHeight(w);
@@ -242,6 +247,7 @@ static int blit(int i, HiresImage img, float rate, s64 born) {
     int size = atomic_load(&opt_filter) == SMOOTH && !fx ? img.scale : enlarged(img.scale);     /* smooth: the display does all of the enlarging */
     int pw = SCREEN_W * size, ph = SCREEN_H * size;
     if (win[i].d) {
+        win[i].d->prompt = prompt;
         u32 *px; int stride, fence = -1, k;
         if (fx && vw > 0 && vh > 0 && vw <= 4096 && vh <= 4096) { pw = vw; ph = vh; }
         if ((img.gpu || fx) && hires_straight(hi)) {        /* the chip draws into the display's own picture */
@@ -296,7 +302,7 @@ static void put(int i, HiresImage img, int smooth_hz, s64 now, s64 born) {
     if (win[i].rate != rate) { if (win[i].rate) win[i].size = 0; win[i].rate = rate; }
     /* the lower screen refreshes less often than the upper one: more than it shows would only wait in line */
     if (!win[i].dirty || (smooth_hz && now - win[i].posted < 1000000000LL / win[i].hz - 3000000)) return;
-    if (!blit(i, img, rate == 60 ? 59.8261f : (float)rate, born)) return;
+    if (!blit(i, img, rate == 60 ? 59.8261f : (float)rate, born, !smooth_hz)) return;
     win[i].dirty = 0; win[i].posted = now;
 }
 
@@ -311,34 +317,61 @@ static void delays(char *out, size_t n) {
 static s64 now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000LL + t.tv_nsec; }
 
 static s64 vsync_at;
-static void on_vsync(int64_t t, void *arg) { vsync_at = t; }
-/* the next refresh of the display, or a while without one */
-static s64 next_vsync(AChoreographer *c) {
-    vsync_at = 0;
+static int vsync_asked;
+static void on_vsync(int64_t t, void *arg) { vsync_at = t; vsync_asked = 0; }
+#define WOKEN 7
+/* the next refresh of the display, or a while without one; 0 when the machine made a picture before that, and that may be told: only once
+ * a refresh, or a device that is slow to draw would never come to anything else */
+static s64 next_vsync(AChoreographer *c, int tell) {
     if (c) {
-        AChoreographer_postFrameCallback64(c, on_vsync, 0);
-        for (int k = 0; k < 4 && !vsync_at; k++) ALooper_pollOnce(25, 0, 0, 0);
+        if (!vsync_asked) { vsync_at = 0; vsync_asked = 1; AChoreographer_postFrameCallback64(c, on_vsync, 0); }
+        for (int k = 0; k < 6 && !vsync_at; k++) if (ALooper_pollOnce(25, 0, 0, 0) == WOKEN) {
+            uint64_t n;
+            if (read(wake_fd, &n, sizeof n) == sizeof n && !vsync_at && tell) return 0;
+        }
+        if (!vsync_at) vsync_asked = 0;
     } else usleep(8000);
     return vsync_at ? vsync_at : now_ns();
+}
+
+/* the screens that are the DS's own picture, ahead of everything that takes longer */
+static void flats(u32 mine[2][SCREEN_W * SCREEN_H], const int *flat, s64 now, s64 born) {
+    if (!flat[0] && !flat[1]) return;
+    pthread_mutex_lock(&win_mu);
+    for (int i = 0; i < 2; i++) if (flat[i]) { win[i].dirty = 1; put(i, (HiresImage){mine[i], 1, 0}, 0, now, born); }
+    pthread_mutex_unlock(&win_mu);
 }
 
 static void *present(void *arg) {
     static u32 mine[2][SCREEN_W * SCREEN_H];
     static HiresImage img[2];
-    u32 seen = 0; s64 born = 0;
+    u32 seen = 0, seen_ahead = 0; s64 born = 0, early = 0; int told = 0;       /* early: the processor's time for a layer drawn ahead */
     int flat[2] = {0, 0};                   /* no 3D on this screen in the last picture: it needs nothing drawn anew and need not wait */
     int size = 0, asked = 0, count = 0, wait = 120; double cost = 0;      /* the size in use, the one it follows, pictures since the last change, how long before trying a larger one; ns a picture */
     double tick = 1e9 / 60; s64 last_tick = 0;      /* what the upper display really refreshes at, whatever was asked of it */
     int unused = 0;                         /* rounds without a picture from the graphics chip */
     int was = 0, pics = 0; s64 drawn = 0, mark = now_ns(), busy = 0;
-    ALooper_prepare(0);
+    ALooper *looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
+    if (wake_fd >= 0) ALooper_addFd(looper, wake_fd, WOKEN, ALOOPER_EVENT_INPUT, 0, 0);
     AChoreographer *cho = AChoreographer_getInstance();
-    setpriority(PRIO_PROCESS, 0, -4);
+    setpriority(PRIO_PROCESS, 0, -8);
     for (;;) {
         int hz = atomic_load(&fast) ? 0 : atomic_load(&opt_smooth), on = atomic_load(&hires_on), idle = 0;
+        int calm = on && !atomic_load(&opt_soften);     /* a screen without 3D is the DS's own picture */
         s64 now;
+        atomic_store(&wake_wanted, calm && hz && (flat[0] || flat[1]));
         if (on && hz && !atomic_load(&paused)) {
-            now = next_vsync(cho);
+            now = next_vsync(cho, !told);
+            told = !now;
+            if (!now) {                     /* the touch screen, mostly: at once, not with the upper display's next refresh */
+                pthread_mutex_lock(&frame_mu);
+                int came = frame_no != seen;
+                seen = frame_no; born = frame_born;
+                if (came) memcpy(mine, shown, sizeof mine);
+                pthread_mutex_unlock(&frame_mu);
+                if (came && calm) flats(mine, flat, now_ns(), born);
+                continue;
+            }
             if (now - last_tick > 4000000 && now - last_tick < 40000000) tick += ((double)(now - last_tick) - tick) * 0.05;
             last_tick = now;
             if (now - drawn < 1000000000LL / hz - 3000000) continue;        /* the display is faster than asked for */
@@ -348,10 +381,16 @@ static void *present(void *arg) {
             clock_gettime(CLOCK_REALTIME, &until);
             until.tv_nsec += 100000000; if (until.tv_nsec >= 1000000000) { until.tv_nsec -= 1000000000; until.tv_sec++; }
             pthread_mutex_lock(&frame_mu);
-            while (atomic_load(&running) && frame_no == seen && !idle) idle = pthread_cond_timedwait(&frame_cv, &frame_mu, &until) == ETIMEDOUT;
+            while (atomic_load(&running) && frame_no == seen && ahead_no == seen_ahead && !idle) idle = pthread_cond_timedwait(&frame_cv, &frame_mu, &until) == ETIMEDOUT;
+            int only = frame_no == seen && ahead_no != seen_ahead;
+            seen_ahead = ahead_no;
             pthread_mutex_unlock(&frame_mu);
             now = now_ns();
             drawn = 0;
+            if (only && atomic_load(&running)) {        /* the picture's 3D, while the machine makes the rest of it */
+                if (on) { HiresOptions o = {size, hz, 0, atomic_load(&opt_gpu), atomic_load(&opt_textures)}; if (size && hires_ahead(atomic_load(&hires), &o)) early = now_ns() - now; }
+                continue;
+            }
         }
         if (!atomic_load(&running)) return 0;
         pthread_mutex_lock(&frame_mu);
@@ -363,11 +402,7 @@ static void *present(void *arg) {
         effects();
         s64 t0 = now_ns();
         int plain = on && !atomic_load(&opt_soften);
-        if (plain && came && (flat[0] || flat[1])) {
-            pthread_mutex_lock(&win_mu);
-            for (int i = 0; i < 2; i++) if (flat[i]) { win[i].dirty = 1; put(i, (HiresImage){mine[i], 1, 0}, 0, now, born); }
-            pthread_mutex_unlock(&win_mu);
-        }
+        if (plain && came) flats(mine, flat, now, born);
         if (on) {
             int want = atomic_load(&opt_scale);
             if (want != asked || !atomic_load(&opt_adapt)) { size = asked = want; count = 0; wait = 120; cost = 0; }
@@ -388,20 +423,20 @@ static void *present(void *arg) {
         }
         pthread_mutex_unlock(&win_mu);
         s64 t1 = now_ns();
-        if (fresh) { pics++; busy += t1 - t0; }
-        int drew = hz;
-        if (on && !atomic_load(&paused)) { HiresOptions o = {size, hz, 0, atomic_load(&opt_gpu), atomic_load(&opt_textures)}; drew |= hires_ahead(atomic_load(&hires), &o); t1 = now_ns(); }     /* the next frame's 3D, while the machine makes the rest of it */
+        if (fresh) { pics++; busy += t1 - t0 + early; }
+        int drew = hz || early;
         double chip_ms = 0; const char *chip_name;
         int chip = on ? hires_gpu(atomic_load(&hires), &chip_ms, &chip_name) : 0, by_chip = on && (img[0].gpu || img[1].gpu);
         if (chip_painted) unused = chip_painted = 0; else if (atomic_load(&hires) && ++unused == 20) hires_rest(atomic_load(&hires));
         atomic_store(&gpu_on, chip < 0 ? -1 : by_chip); atomic_store(&gpu_us, (int)(chip_ms * 1000));
         if ((by_chip ? fresh && chip_ms > 0 : drew) && on && img[0].scale + img[1].scale > 2 && asked > 1) {
-            double due = 1e9 / (hz ? hz : 60), t = by_chip ? chip_ms * 1e6 : (double)(t1 - t0);
+            double due = 1e9 / (hz ? hz : 60), t = by_chip ? chip_ms * 1e6 : (double)(t1 - t0 + early);
             if (hz && tick > due) due = tick;
             cost = count++ ? cost + (t - cost) * 0.1 : t;
             if (count > (by_chip ? 45 : 15) && cost > due * 0.95 && size > 2) { size--; count = 0; wait = wait < 1800 ? wait * 2 : wait; }
             else if (count > wait && size < asked && cost * (size + 1) * (size + 1) / (size * size) < due * 0.75) { size++; count = 0; }
         }
+        early = 0;
         if (t1 - mark > 500000000LL) {
             atomic_store(&pic_fps10, (int)(pics * 10000000000LL / (t1 - mark)));
             atomic_store(&pic_ms10, pics ? (int)(busy / pics / 100000) : 0);
@@ -520,6 +555,57 @@ static void show(void) {
     frame_no++;
     pthread_cond_signal(&frame_cv);
     pthread_mutex_unlock(&frame_mu);
+    uint64_t one = 1;
+    if (atomic_load(&wake_wanted) && write(wake_fd, &one, sizeof one) < 0) {}
+}
+
+/* A round of the machine. Games read the buttons and the touch screen when the DS has shown a picture (line 192), and change the next one
+ * by them. So a round begins there, right after the player's input was taken, and ends when that next picture is complete:
+ * it is on its way to the display as soon as it exists, and is the first one that input can have changed. */
+#define REST 192
+static void go_round(int hi) {
+    if (g->vcount + 1 != 263) nds_run_to(g, 0);         /* not from a state that an earlier version saved at line 0 */
+    if (hi && !g->skip) { pthread_mutex_lock(&frame_mu); ahead_no++; pthread_cond_signal(&frame_cv); pthread_mutex_unlock(&frame_mu); }
+    nds_run_to(g, REST);
+}
+
+/* Going with the display. It refreshes 60 times a second and a DS makes 59.83 pictures, so by itself the time a finished picture waits
+ * for the next refresh goes up and down between nothing and a whole one, every six seconds, and at the turn one is shown twice.
+ * Instead the machine is held to finish just before the display takes a picture: at most 0.7% faster or slower than a DS, 0.3%
+ * once it is there. The sound follows (pace_ppm), and so does the game's clock (rtc_hold). Returns what to add to a round's time. */
+#define REFRESH 16667.0
+static struct { u32 seen[2]; int missing, rounds, off; double sum, dev, extra; s64 owed; } lock;
+static s64 pace(void) {
+    u32 n[2] = {atomic_load(&ready[0].n), atomic_load(&ready[1].n)};
+    int came[2] = {n[0] != lock.seen[0], n[1] != lock.seen[1]};
+    lock.seen[0] = n[0]; lock.seen[1] = n[1];
+    lock.missing = came[1] ? 0 : lock.missing + 1;
+    int i = came[1] ? 1 : came[0] && lock.missing > 30 ? 0 : -1;        /* the touch screen counts, if there is one */
+    if (lock.off) { lock.off--; return 0; }
+    double add = lock.sum;
+    if (i >= 0) {
+        /* the other screen's takes longer: if it is little, wait for it, so that it makes the same refresh */
+        double more = i && came[0] ? atomic_load(&ready[0].age) - atomic_load(&ready[1].age) : 0;
+        lock.extra += ((more > 0 && more < 5000 ? more : 0) - lock.extra) * 0.05;
+        double want = 1500 + 2 * lock.dev;
+        want = (want > 4000 ? 4000 : want) + lock.extra;
+        double e = fmod(atomic_load(&ready[i].slack) - want, REFRESH);
+        if (e > REFRESH / 2) e -= REFRESH; else if (e < -REFRESH / 2) e += REFRESH;
+        lock.dev += (fabs(e) - lock.dev) * 0.03;
+        add = lock.sum + e * 0.04;
+        if (fabs(add) < 118) lock.sum += e * 0.0005;
+        if (++lock.rounds > 1800 && lock.dev > 4000) {      /* a display that refreshes at some other rate: nothing to go with */
+            fprintf(stderr, "pace: no steady refresh to go with\n");
+            memset(&lock, 0, sizeof lock); lock.off = 7200;
+            atomic_store(&pace_ppm, 0);
+            return 0;
+        }
+    }
+    add = add > 118 ? 118 : add < -118 ? -118 : add;
+    atomic_store(&pace_ppm, (int)(add * 1e9 / FRAME_NS));
+    lock.owed -= (s64)(add * 1000);                         /* the game's time that went by too early */
+    if ((lock.owed > 20000000 || lock.owed < -20000000) && rtc_hold(g, lock.owed * 33513982 / 1000000000)) lock.owed = 0;
+    return (s64)(add * 1000);
 }
 
 /* Fast forward runs a number of the game's frames in the time of one picture, and draws only the last. The number is
@@ -543,7 +629,8 @@ static void *machine(void *arg) {
     audio_open();
     hint_open();
     s64 next = now_ns(), mark = next, busy = 0, worst = 0, late = 0, logged = next;
-    int frames = 0, was_fast = 0;
+    int frames = 0, was_fast = 0, skip = 0;
+    if (g->vcount + 1 == 263) nds_run_to(g, REST);
     Rewind *back = 0; int back_secs = 0;
     u32 tap = 0; int tap_left = 0;
     for (u32 n = 1; atomic_load(&running); n++) {
@@ -563,8 +650,8 @@ static void *machine(void *arg) {
         if (back && atomic_load(&rewinding)) {      /* steps of half a second, 12 a second; at the oldest one the picture stands still */
             s16 none[1024 * 2];
             if (rewind_pop(back, g)) {
-                g->keys = 0; g->touch_down = 0; g->skip = g->skip_next = 0;
-                nds_run_frame(g);
+                g->keys = 0; g->touch_down = 0; g->skip = g->skip_next = skip = 0;
+                go_round(0);
                 while (nds_audio_take(g, none, 1024) == 1024) {}
                 show();
             }
@@ -575,7 +662,7 @@ static void *machine(void *arg) {
         }
         if (back && n % 30 == 0) rewind_push(back, g);
         s64 t0 = now_ns();
-        if (!g->skip_next) read_at = t0;
+        if (!skip) read_at = t0;
         u32 t = atomic_load(&in_touch), in = atomic_load(&in_keys) | atomic_exchange(&in_press, 0), fresh_tap = atomic_exchange(&in_tap, 0);
         /* games look at the touch screen a few times before they believe it: a tap lasts three frames at least */
         if (fresh_tap) { tap = fresh_tap; tap_left = 3; }
@@ -591,10 +678,10 @@ static void *machine(void *arg) {
         if (cheats.n) cheat_run(&cheats, g);
         int ff = atomic_load(&fast), speed = atomic_load(&ff_speed);
         if (ff && !was_fast) { memset(&fwd, 0, sizeof fwd); fsnd.n = 0; fsnd.on = 0; }
-        g->skip = g->skip_next;             /* decided a frame ahead: its 3D layer was drawn, or not, with the last one */
-        if (ff && !g->skip) { fwd_choose(speed ? speed / 100 : 16); fwd.i = 0; }
-        g->skip_next = ff && ++fwd.i < fwd.k;
-        nds_run_frame(g);
+        g->skip = g->skip_next = skip;      /* its 2D and its 3D layer: both are drawn in this round */
+        if (ff && !skip) { fwd_choose(speed ? speed / 100 : 16); fwd.i = 0; }
+        skip = ff && ++fwd.i < fwd.k;
+        go_round(hi && !atomic_load(&opt_smooth));
         s16 snd[1024 * 2];
         for (u32 k; (k = nds_audio_take(g, snd, 1024)) != 0;) { if (ff || fsnd.on) fast_sound_add(snd, k); else ring_push(snd, k); if (k < 1024) break; }
         if (!g->skip) {
@@ -636,6 +723,7 @@ static void *machine(void *arg) {
         if (g->arm9.stop && g->arm7.stop) break;
         if (g->skip) continue;              /* the frames of one picture run in one go */
         next += FRAME_NS;
+        if (!ff) next += pace(); else atomic_store(&pace_ppm, 0);
         if (now_ns() > next + 3 * FRAME_NS) next = now_ns();        /* far behind: don't rush to catch up */
         else sleep_until(next);
         if (ff) show();                     /* at even times, however long its frames took */
@@ -705,6 +793,7 @@ FN(jstring, start)(JNIEnv *e, jclass k, jstring jrom, jstring jpack, jstring jsa
     nds_direct_boot(g, pack.arm9, pack.arm9_len);
     boot = malloc(state_size(g));
     boot_len = boot ? state_write(g, boot) : 0;
+    wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     atomic_store(&running, 1);
     pthread_attr_t at;
     pthread_attr_init(&at);
@@ -721,7 +810,7 @@ FN(void, setSurface)(JNIEnv *e, jclass k, jint i, jobject surface, jint hz) {
     pthread_mutex_lock(&win_mu);            /* waits for a frame being drawn: the old surface may go after this returns */
     if (win[i].d) direct_close(win[i].d);
     if (win[i].w) ANativeWindow_release(win[i].w);
-    win[i].d = w && atomic_load(&opt_direct) ? direct_open(w) : 0;
+    win[i].d = w && atomic_load(&opt_direct) ? direct_open(w, i) : 0;
     win[i].w = w; win[i].size = 0; win[i].rate = 0; win[i].hz = hz < 60 ? 60 : hz; win[i].dirty = 1; win[i].posted = 0;
     pthread_mutex_unlock(&win_mu);
     pthread_mutex_lock(&frame_mu); frame_no++; pthread_cond_signal(&frame_cv); pthread_mutex_unlock(&frame_mu);

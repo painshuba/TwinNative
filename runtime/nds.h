@@ -102,7 +102,8 @@ typedef struct Nds {
 
 Nds *nds_create(const u8 *rom, u32 rom_size);
 void nds_direct_boot(Nds *s, const u8 *arm9, u32 arm9_len);
-void nds_run_frame(Nds *s);
+void nds_run_frame(Nds *s);             /* lines 0 to 262 */
+void nds_run_to(Nds *s, u32 line);      /* on from where it stands, until `line` is next (0 to 262); at least one */
 void nds_remap(Nds *s);
 void nds_lid(Nds *s, int closed);
 void nds_request_irq(Nds *s, int cpu, u32 bits);

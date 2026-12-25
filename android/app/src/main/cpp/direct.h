@@ -26,7 +26,12 @@ static struct {
     void (*opaque)(ASurfaceTransaction *, ASurfaceControl *, int);
     int64_t (*latched)(ASurfaceTransactionStats *);
     int (*fence)(ASurfaceTransactionStats *, ASurfaceControl *);
+    int64_t (*acquired)(ASurfaceTransactionStats *, ASurfaceControl *);        /* when the graphics chip was done; may be missing */
 } sc;
+
+/* For the machine's pace (host.c), by screen: how long the last picture lay ready before the display took it, and how old its buttons were
+ * when it was ready, in microseconds; how many such pictures there were. Only those sent as soon as the machine had made them. */
+static struct { atomic_int slack, age; atomic_uint n; } ready[2];
 
 static int direct_there(void) {
     if (sc.state) return sc.state > 0;
@@ -40,17 +45,19 @@ static int direct_there(void) {
     GET(geometry, "ASurfaceTransaction_setGeometry"); GET(rate, "ASurfaceTransaction_setFrameRate"); GET(opaque, "ASurfaceTransaction_setBufferTransparency");
     GET(latched, "ASurfaceTransactionStats_getLatchTime"); GET(fence, "ASurfaceTransactionStats_getPreviousReleaseFenceFd");
 #undef GET
+    *(void **)&sc.acquired = dlsym(h, "ASurfaceTransactionStats_getAcquireTime");
     sc.state = ok ? 1 : -1;
     return ok;
 }
 
 #define DIRECT_BUFS 6
 typedef struct Direct Direct;
-typedef struct { Direct *d; int prev; s64 born; } DirectSent;
+typedef struct { Direct *d; int prev; s64 born, sent; } DirectSent;     /* sent: 0 when its time has nothing to do with the machine's */
 struct Direct {
     pthread_mutex_t mu;
     ASurfaceControl *c;
     struct { AHardwareBuffer *b; int w, h, gpu, busy, fence; u32 used; } buf[DIRECT_BUFS];
+    int screen, prompt;                     /* prompt: what is sent now was made just now */
     int last, refs;                         /* the buffer sent last; the owner and every picture on its way */
     u32 seq;
     float rate;
@@ -81,18 +88,25 @@ static void direct_done(void *p, ASurfaceTransactionStats *st) {
         int was = atomic_load(&d->delay10), now = (int)((at - s->born) / 100000);
         atomic_store(&d->delay10, was ? was + (now - was) / 8 : now);
     }
+    if (at > 0 && s->sent && s->born) {
+        s64 done = sc.acquired ? sc.acquired(st, d->c) : 0, t = done > s->sent && done < at ? done : s->sent;
+        if (at > t && at - t < 100000000) {
+            atomic_store(&ready[d->screen].slack, (int)((at - t) / 1000)); atomic_store(&ready[d->screen].age, (int)((t - s->born) / 1000));
+            atomic_fetch_add(&ready[d->screen].n, 1);
+        }
+    }
     free(s);
     direct_unref(d);
 }
 
-static Direct *direct_open(ANativeWindow *w) {
+static Direct *direct_open(ANativeWindow *w, int screen) {
     if (!direct_there()) return 0;
     Direct *d = calloc(1, sizeof *d);
     if (!d) return 0;
     d->c = sc.from_window(w, "TwinNative");
     if (!d->c) { free(d); return 0; }
     pthread_mutex_init(&d->mu, 0);
-    d->last = -1; d->refs = 1;
+    d->last = -1; d->refs = 1; d->screen = screen;
     for (int i = 0; i < DIRECT_BUFS; i++) d->buf[i].fence = -1;
     return d;
 }
@@ -150,7 +164,7 @@ static void direct_end(Direct *d, int k, int vw, int vh, float rate, s64 born, i
     sc.opaque(t, d->c, 2);
     if (rate != d->rate) { sc.rate(t, d->c, rate, 0); d->rate = rate; }
     pthread_mutex_lock(&d->mu);
-    *s = (DirectSent){d, d->last, born};
+    *s = (DirectSent){d, d->last, born, d->prompt ? now_ns() : 0};
     d->last = k; d->buf[k].used = ++d->seq; d->refs++;
     pthread_mutex_unlock(&d->mu);
     sc.on_complete(t, s, direct_done);
