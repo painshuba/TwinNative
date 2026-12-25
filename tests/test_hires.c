@@ -91,6 +91,71 @@ int main(int argc, char **argv) {
         int ok = d1 < 3.3 && worst < 3.3;      /* the floor's far tiles are finer than a pixel, and the DS rounds corners to whole pixels */ bad |= !ok;
         printf("%s %-9s at 1x %.2f%% of pixels differ from the DS's (%.2f%% beyond a neighbour); at 2x-8x up to %.2f%%\n", ok ? "  ok  " : "FAILED", c[i].name, d0, d1, worst);
     }
+    /* the graphics chip, where this machine has one or acts one: the same picture as the processor's */
+    {
+        static u32 cpu[2048 * 1536], gpu[2048 * 1536]; double ms; const char *name; int chip = 0;
+        for (unsigned i = 0; i < sizeof c / sizeof *c && chip >= 0; i++) {
+            io16(0x60, c[i].disp); io16(0x50, c[i].bld); io16(0x54, 7); io16(0x6C, c[i].bright);
+            double worst = 0, all = 0; char what[60] = "";
+            for (int k = 0; k < 8; k++) {
+                for (int f = 0; f < 4; f++) { scene(k * 0.05, c[i].kind); run(); }
+                HiresOptions o = {1 + k, 0, k == 5}; HiresImage im[2]; int t;
+                hires_draw(h, due, &o, im); t = im[1].scale > im[0].scale || !im[0].px;
+                for (t = 0; t < 2; t++) if (im[t].scale == 1 + k || o.soften) break;
+                int m = im[t].scale, w = 256 * m, hh = 192 * m; memcpy(cpu, im[t].px, (size_t)(w * hh) * 4);
+                o.gpu = 1; hires_draw(h, due, &o, im);
+                chip = hires_gpu(h, &ms, &name);
+                if (chip < 0) break;
+                if (!im[t].gpu || im[t].scale != m || !hires_paint(h, t, m, 0, 0, 0, 0, gpu, w)) { printf("FAILED: %s: no picture from the graphics chip at %dx\n", c[i].name, m); bad = 1; break; }
+                int off = 0; for (int q = 0; q < w * hh; q++) { u32 g = gpu[q], v = (g & 0xFF) << 16 | (g & 0xFF00) | (g >> 16 & 0xFF); off += far_off(v, cpu[q], 4); gpu[q] = v; }
+                double d = 100.0 * off / (w * hh); all += d; if (d > worst) { worst = d; snprintf(what, sizeof what, "%dx", 1 + k); }
+                if (dir && k == 3) { char nm[40]; snprintf(nm, sizeof nm, "%s_gpu", c[i].name); ppm(dir, nm, (HiresImage){gpu, m}); snprintf(nm, sizeof nm, "%s_cpu", c[i].name); ppm(dir, nm, (HiresImage){cpu, m}); }
+            }
+            if (chip < 0) { printf("  --   no graphics chip to test here\n"); break; }
+            int ok = worst < 1.0; bad |= !ok;
+            printf("%s %-9s from the graphics chip: %.3f%% of pixels differ from the processor's, at most %.3f%% (%s)\n", ok ? "  ok  " : "FAILED", c[i].name, all / 8, worst, what);
+        }
+        /* everything a polygon can be, at random: all texture formats, mirrored and clamped, blended, decals, toon and highlight,
+         * shadows, equal depths, wires, alpha tests, bitmaps behind it all */
+        if (chip > 0) {
+            u8 keep[4]; memcpy(keep, s->vramcnt, 4); static u8 old[0xA4000]; memcpy(old, s->vram, sizeof old);
+            u32 x = 12345; const char *part = "";
+#define RND(n) ((x = x * 1664525u + 1013904223u) >> 8) % (n)
+            s->vramcnt[0] = 0x83; s->vramcnt[1] = 0x8B; s->vramcnt[2] = 0x93; s->vramcnt[3] = 0x9B; nds_remap(s);
+            for (int i = 0; i < 4; i++) for (u32 k = 0; k < 0x20000; k++) vram_texslot[i][k] = (u8)RND(256);
+            for (u32 k = 0; k < 0x4000; k++) if (vram_texpal[0]) vram_texpal[0][k] = (u8)RND(256);
+            double all = 0, worst = 0; int at = 0, n = 0, drawn = 0;
+            for (int q = 0; q < 160 && !bad; q++) {
+                static const u32 sets[8] = {0x01, 0x09, 0x0D, 0x0B, 0x29, 0x89, 0x4009, 0xF9}; u32 disp = sets[q & 7];
+                io16(0x60, disp); io16(0x340, RND(20)); io32(0x350, RND(2) ? 0x3F1F0000 | RND(0x8000) : 0x3F000000); io16(0x356, RND(0x10000));
+                for (int i = 0; i < 32; i++) io16(0x380 + 2 * (u32)i, RND(0x8000));
+                for (int f = 0; f < 3; f++) {
+                    gx(0x10, 0); double p = 1.6, m[16] = {p * .75, 0, 0, 0, 0, p, 0, 0, 0, 0, -1.02, -1, 0, 0, -0.4, 0}; mtx(m); gx(0x10, 2); gx(0x15, 0); gx(0x60, 0xBFFF0000);
+                    u32 hold = x; if (f) x = hold;
+                    for (int k = 0; k < 24; k++) {
+                        u32 mode = RND(4), id = RND(5) * 9, a = RND(3) ? 31 : RND(32), fmt = (u32)(q / 8 + k) % 8, ls = RND(4), lt = RND(4);
+                        gx(0x2A, RND(0x10000) | (u32)RND(16) << 16 | ls << 20 | lt << 23 | fmt << 26 | (u32)RND(2) << 29); gx(0x2B, RND(0x200));
+                        gx(0x29, 0xC0 | mode << 4 | a << 16 | id << 24 | (u32)RND(2) << 11 | (u32)(RND(6) == 0) << 14 | (u32)RND(2) << 15); gx(0x40, 1);
+                        double cx = (int)RND(400) / 100.0 - 2, cy = (int)RND(300) / 100.0 - 1.5, cz = -2.5 - (int)RND(400) / 100.0, r = .4 + (int)RND(120) / 100.0, tilt = (int)RND(100) / 100.0 - .5;
+                        for (int i = 0; i < 4; i++) { int l = i == 0 || i == 3, b = i < 2; gx(0x20, RND(0x8000)); uv(l ? -20 : 60, b ? 70 : -10); vtx(cx + (l ? -r : r), cy + (b ? -r : r), cz + (l ? tilt : -tilt)); }
+                    }
+                    gx(0x50, (u32)(q >> 3 & 3)); run();
+                }
+                HiresOptions o = {1 + q % 4, 0, 0}; HiresImage im[2]; int t = 0;
+                hires_draw(h, due, &o, im); for (t = 0; t < 2; t++) if (im[t].scale == o.scale) break;
+                int mm = im[t & 1].scale, w = 256 * mm, hh = 192 * mm; if (t > 1) continue;
+                memcpy(cpu, im[t].px, (size_t)(w * hh) * 4); o.gpu = 1; hires_draw(h, due, &o, im);
+                if (!im[t].gpu) { if (o.scale > 1) { printf("FAILED: scene %d not from the graphics chip\n", q); bad = 1; } continue; }
+                hires_paint(h, t, mm, 0, 0, 0, 0, gpu, w);
+                int off = 0, some = 0; for (int i = 0; i < w * hh; i++) { u32 g = gpu[i], v = (g & 0xFF) << 16 | (g & 0xFF00) | (g >> 16 & 0xFF); off += far_off(v, cpu[i], 4); some += cpu[i] != cpu[0]; gpu[i] = v; }
+                double d = 100.0 * off / (w * hh); all += d; n++; drawn += some > w * hh / 4; if (d > worst) { worst = d; at = q; if (dir) { ppm(dir, "random_gpu", (HiresImage){gpu, mm}); ppm(dir, "random_cpu", (HiresImage){cpu, mm}); } }
+            }
+            int ok = n > 100 && drawn > n * 3 / 4 && all / n < 1.0 && worst < 5.0; bad |= !ok;
+            printf("%s %d random scenes: %.3f%% of pixels differ, at most %.2f%% (scene %d, 3D control %d)%s\n", ok ? "  ok  " : "FAILED", n, n ? all / n : 0, worst, at, at & 7, part);
+            memcpy(s->vramcnt, keep, 4); memcpy(s->vram, old, sizeof old); nds_remap(s); io32(0x350, 0x3F000000); io16(0x354, 0x7FFF); io16(0x340, 0);
+        }
+        if (chip > 0) printf("       (%s)\n", name);
+    }
     /* a game with 3D at 30 a second: between two of its frames things must be on their way */
     io16(0x60, 0x01); io16(0x50, 0); io16(0x6C, 0);
     double at[3] = {0}; int steps = 0, order = 1; double prev = 1e9; HiresOptions o = {2, 120, 0}; HiresImage im[2];

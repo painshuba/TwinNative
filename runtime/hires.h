@@ -14,12 +14,13 @@ typedef struct Hires Hires;
 
 #define HIRES_MAX 8
 
-typedef struct { const u32 *px; int scale; } HiresImage;       /* 0xAARRGGBB, 256 * scale by 192 * scale */
+typedef struct { const u32 *px; int scale, gpu; } HiresImage;  /* 0xAARRGGBB, 256 * scale by 192 * scale; gpu: px is NULL and hires_paint finishes it */
 
 typedef struct {
     int scale;          /* the 3D layer: 1 to HIRES_MAX */
     int smooth;         /* draw moments between the game's 3D frames; the picture is then later by one 3D frame */
     int soften;         /* round off the 2D layers' stairs (Scale2x, twice) */
+    int gpu;            /* have the graphics chip draw, where it can */
 } HiresOptions;
 
 /* Both NULL when there is no memory. The machine's thread: */
@@ -33,6 +34,13 @@ int hires_draw(Hires *h, s64 now_ns, const HiresOptions *o, HiresImage out[2]);
 /* The same thread, after hires_draw: the 3D layer of the frame the machine is making now is known already, so it is drawn
  * while there is time, and that frame's hires_draw finds it done. 1 when it drew something. Nothing to do with smooth. */
 int hires_ahead(Hires *h, const HiresOptions *o);
+/* A picture with gpu set, enlarged to `size` pixels a DS pixel (a multiple of its scale), with host.c's filter and colours.
+ * Into `hardware`, an AHardwareBuffer, with a fence to wait for in *fence (-1: none); or into px. 0 when it failed. */
+int hires_paint(Hires *h, int screen, int size, int filter, int colours, void *hardware, int *fence, u32 *px, int stride);
+void hires_rest(Hires *h);           /* nothing was painted for a while: keep no hardware buffers */
+int hires_straight(Hires *h);        /* `hardware` works */
+/* -1: the graphics chip was asked for and can't; 0: not used; 1: used. ms: its time for a picture, 0 when not known. The drawing thread only. */
+int hires_gpu(Hires *h, double *ms, const char **name);
 /* For the display: 3D frames a second the game makes (0: no 3D), and what share of its polygons were followed. */
 void hires_info(Hires *h, int *fps3d, int *matched_pct);
 

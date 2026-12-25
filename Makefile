@@ -8,17 +8,17 @@ CASES ?= 300000
 
 tools: build/compile build/headless
 build/compile: tools/compile.c $(ALL) $(HDR) | build
-	$(CC) $(CFLAGS) -o $@ tools/compile.c $(ALL) -lpthread -lm
+	$(CC) $(CFLAGS) -o $@ tools/compile.c $(ALL) -lpthread -lm -ldl
 build/headless: tools/headless.c tests/a64sim.c $(ALL) $(HDR) | build
-	$(CC) $(CFLAGS) -o $@ tools/headless.c tests/a64sim.c $(ALL) -lpthread -lm
+	$(CC) $(CFLAGS) -o $@ tools/headless.c tests/a64sim.c $(ALL) -lpthread -lm -ldl
 build/difftest build/test_overlay: build/%: tests/%.c tests/a64sim.c $(CORE) $(HDR) | build
 	$(CC) $(CFLAGS) -o $@ $< tests/a64sim.c $(CORE)
 build/test_save: tests/test_save.c $(ALL) $(HDR) | build
-	$(CC) $(CFLAGS) -o $@ $< $(ALL) -lpthread -lm
+	$(CC) $(CFLAGS) -o $@ $< $(ALL) -lpthread -lm -ldl
 build/test_hires: tests/test_hires.c $(ALL) $(HDR) | build
-	$(CC) $(CFLAGS) -o $@ $< $(ALL) -lpthread -lm
+	$(CC) $(CFLAGS) -o $@ $< $(ALL) -lpthread -lm -ldl
 build/test_state: tests/test_state.c tests/a64sim.c $(ALL) $(HDR) | build
-	$(CC) $(CFLAGS) -o $@ $< tests/a64sim.c $(ALL) -lpthread -lm
+	$(CC) $(CFLAGS) -o $@ $< tests/a64sim.c $(ALL) -lpthread -lm -ldl
 build/fuzz: tests/fuzz_rom.c tests/a64sim.c $(CORE) $(HDR) | build
 	$(CC) $(CFLAGS) -O1 -fsanitize=address,undefined -fno-sanitize=shift -o $@ $< tests/a64sim.c $(CORE)
 build/rom/test.nds: tests/rom/build.py $(wildcard tests/rom/*) | build

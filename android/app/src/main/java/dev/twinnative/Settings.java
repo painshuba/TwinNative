@@ -60,7 +60,8 @@ final class Settings {
         list("stats", "0", false, "Show speed", "", "0", "Off", "1", "Frames a second", "2", "Everything");
 
         section("Graphics");
-        list("scale", "1", true, "3D resolution", "Higher is sharper and takes more of the processor.", "1", "1x, as on the DS", "2", "2x", "3", "3x", "4", "4x", "5", "5x", "6", "6x", "7", "7x", "8", "8x");
+        list("renderer", "gpu", true, "3D is drawn by", "The graphics chip manages high resolutions with less power. Both should look the same.", "gpu", "Graphics chip (GPU)", "cpu", "Processor (CPU)");
+        list("scale", "1", true, "3D resolution", "From 2x on. Higher is sharper and takes more power.", "1", "1x, as on the DS", "2", "2x", "3", "3x", "4", "4x", "5", "5x", "6", "6x", "7", "7x", "8", "8x");
         onOff("adapt", true, true, "Lower it when needed", "A smaller 3D resolution for scenes that would not run smoothly, and back up after them.");
         list("smooth", "0", true, "Frame rate", "Draws frames between the game's own. The game keeps its speed.", "0", "The game's own", "60", "Up to 60 fps", "120", "Up to 120 fps");
         list("filter", "sharp", true, "Filter", "", "sharp", "Sharp pixels", "smooth", "Smooth", "grid", "LCD grid", "lines", "Scanlines");

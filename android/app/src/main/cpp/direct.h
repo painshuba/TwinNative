@@ -50,7 +50,7 @@ typedef struct { Direct *d; int prev; s64 born; } DirectSent;
 struct Direct {
     pthread_mutex_t mu;
     ASurfaceControl *c;
-    struct { AHardwareBuffer *b; int w, h, busy, fence; u32 used; } buf[DIRECT_BUFS];
+    struct { AHardwareBuffer *b; int w, h, gpu, busy, fence; u32 used; } buf[DIRECT_BUFS];
     int last, refs;                         /* the buffer sent last; the owner and every picture on its way */
     u32 seq;
     float rate;
@@ -103,8 +103,8 @@ static void direct_close(Direct *d) {
     direct_unref(d);
 }
 
-/* A picture to draw into: its memory and row length in pixels; -1 when all are still in use, -2 when it doesn't work here. */
-static int direct_begin(Direct *d, int w, int h, u32 **px, int *stride) {
+/* A picture to draw into: its memory and row length in pixels (gpu: neither, the graphics chip draws into the buffer itself); -1 when all are still in use, -2 when it doesn't work here. */
+static int direct_begin(Direct *d, int w, int h, int gpu, u32 **px, int *stride) {
     int k = -1;
     pthread_mutex_lock(&d->mu);
     for (int i = 0; i < DIRECT_BUFS; i++) {
@@ -119,16 +119,17 @@ static int direct_begin(Direct *d, int w, int h, u32 **px, int *stride) {
     if (k >= 0) d->buf[k].busy = 1;
     pthread_mutex_unlock(&d->mu);
     if (k < 0) return -1;
-    if (d->buf[k].b && (d->buf[k].w != w || d->buf[k].h != h)) { AHardwareBuffer_release(d->buf[k].b); d->buf[k].b = 0; }
+    if (d->buf[k].b && (d->buf[k].w != w || d->buf[k].h != h || d->buf[k].gpu != gpu)) { AHardwareBuffer_release(d->buf[k].b); d->buf[k].b = 0; }
     if (!d->buf[k].b) {
         AHardwareBuffer_Desc q = {.width = (u32)w, .height = (u32)h, .layers = 1, .format = AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM,
-                                  .usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY};
+                                  .usage = (gpu ? AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT : AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN) | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY};
         if (AHardwareBuffer_allocate(&q, &d->buf[k].b)) {
             q.usage &= ~(u64)AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
             if (AHardwareBuffer_allocate(&q, &d->buf[k].b)) { d->buf[k].b = 0; d->buf[k].busy = 0; return -2; }
         }
-        d->buf[k].w = w; d->buf[k].h = h;
+        d->buf[k].w = w; d->buf[k].h = h; d->buf[k].gpu = gpu;
     }
+    if (gpu) return k;
     AHardwareBuffer_Desc q;
     AHardwareBuffer_describe(d->buf[k].b, &q);
     void *at = 0;
@@ -136,13 +137,15 @@ static int direct_begin(Direct *d, int w, int h, u32 **px, int *stride) {
     *px = at; *stride = (int)q.stride;
     return k;
 }
-static void direct_end(Direct *d, int k, int vw, int vh, float rate, s64 born) {
-    AHardwareBuffer_unlock(d->buf[k].b, 0);
+static void direct_cancel(Direct *d, int k) { if (!d->buf[k].gpu) AHardwareBuffer_unlock(d->buf[k].b, 0); pthread_mutex_lock(&d->mu); d->buf[k].busy = 0; pthread_mutex_unlock(&d->mu); }
+/* fence: what to wait for before showing it, or -1; it is taken over */
+static void direct_end(Direct *d, int k, int vw, int vh, float rate, s64 born, int fence) {
+    if (!d->buf[k].gpu) AHardwareBuffer_unlock(d->buf[k].b, 0);
     ASurfaceTransaction *t = sc.create();
     DirectSent *s = malloc(sizeof *s);
-    if (!t || !s) { free(s); if (t) sc.destroy(t); d->buf[k].busy = 0; return; }
+    if (!t || !s) { free(s); if (t) sc.destroy(t); if (fence >= 0) close(fence); d->buf[k].busy = 0; return; }
     ARect from = {0, 0, d->buf[k].w, d->buf[k].h}, to = {0, 0, vw, vh};
-    sc.buffer(t, d->c, d->buf[k].b, -1);
+    sc.buffer(t, d->c, d->buf[k].b, fence);
     sc.geometry(t, d->c, &from, &to, 0);
     sc.opaque(t, d->c, 2);
     if (rate != d->rate) { sc.rate(t, d->c, rate, 0); d->rate = rate; }

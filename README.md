@@ -80,6 +80,9 @@ one large, one above the other, or one at a time. Filters: sharp, smooth, LCD gr
   show; it still makes edges cleaner.
 - **Soften 2D graphics** rounds off their stairs (Scale2x).
 
+- **3D is drawn by** the graphics chip (OpenGL ES 3 with shader framebuffer fetch, which Adreno chips have) or the processor. The chip's version (`runtime/hires_gl.c`) follows the
+  processor's arithmetic: over random scenes with everything a DS polygon can be, about 0.03% of pixels differ. Without such a chip, or if anything goes wrong, the processor draws.
+
 This runs beside the machine (`runtime/hires.c`) and changes nothing in it, so it cannot affect a game's logic or saves. Fast forward runs as many frames in each sixtieth of a second as the device can hold evenly, up to the chosen speed, and draws only the last of them. Its sound is
 shortened without changing the pitch.
 
@@ -100,7 +103,7 @@ screens at once keep the DS's picture.
 
 ## Known gaps
 
-- 3D is drawn by the CPU, enlarged or not. High resolutions with 120 fps cost battery and may be too much for busy scenes.
+- At 1x, and with the processor chosen, 3D is drawn by the CPU. High resolutions then cost battery and may be too much for busy scenes.
 - No Wi-Fi or local multiplayer, no DSi-only games, and the microphone only knows blowing.
 - No RetroAchievements, custom shaders, on-screen buttons, or import of cheat databases.
 - Timing is approximate (one cycle an instruction).
@@ -109,7 +112,7 @@ screens at once keep the DS's picture.
 ## Tests
 
 `make test` on Linux, with clang, lld, llvm and Pillow: random code compiled against interpreted, every generated instruction
-against LLVM's assembler, overlays, save chips, save states and rewind, cheat codes, the enlarged picture against the DS's, damaged files, and a homebrew program on the whole machine. On a PC the ARM64 code
+against LLVM's assembler, overlays, save chips, save states and rewind, cheat codes, the enlarged picture against the DS's, the graphics chip's against the processor's (Mesa's software one will do), damaged files, and a homebrew program on the whole machine. On a PC the ARM64 code
 runs in a simulator (`tests/a64sim.c`); on an ARM64 machine it runs directly.
 
 ## Credits
