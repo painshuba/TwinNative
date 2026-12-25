@@ -65,7 +65,7 @@ public final class GameActivity extends Activity implements DisplayManager.Displ
     private Presentation other;
     private AlertDialog failed;
     private boolean started, front, swapped, upper, fast, lid;   // upper: the setting `swapped` last came from
-    private int pressed, stick, shownOn = -1;
+    private int pressed, stick, held, shownOn = -1;
     private long since;                         // when this stretch of playing began; 0 while paused
     private final Map<Integer, String> keys = new HashMap<>();
     private String layout = "";                 // the settings the screens were laid out for
@@ -107,11 +107,11 @@ public final class GameActivity extends Activity implements DisplayManager.Displ
     private void load() {
         try { game.keepSave(); } catch (IOException e) { android.util.Log.w("TwinNative", "the save was not copied", e); }
         try { if (game.log().isFile()) Files.move(game.log().toPath(), game.lastLog().toPath(), StandardCopyOption.REPLACE_EXISTING); } catch (IOException ignored) { }
-        String m = game.build(false);
+        String m = game.build(this, false);
         if (!m.startsWith("!")) {
             String e = start();
             if (e != null) {            // from another version of the app, or damaged: compile it again, once
-                m = game.build(true);
+                m = game.build(this, true);
                 e = m.startsWith("!") ? m.substring(1) : start();
             }
             m = e == null ? "" : "!" + e;
@@ -297,8 +297,10 @@ public final class GameActivity extends Activity implements DisplayManager.Displ
         int code = e.getKeyCode();
         boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
         if (over.getChildCount() > 0) {         // the menu's: Android moves the ring and presses
-            if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_BUTTON_MODE) { if (!down && !e.isCanceled()) back(); return true; }
-            return super.dispatchKeyEvent(e);
+            int plain = Look.plain(code);
+            if (down) held = code;
+            if (plain == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_BUTTON_MODE) { if (!down && held == code && !e.isCanceled()) back(); return true; }
+            return super.dispatchKeyEvent(plain == code ? e : Look.as(plain, e));
         }
         if (code == KeyEvent.KEYCODE_BACK) { if (!down && !e.isCanceled()) openMenu(); return true; }
         String what = keys.get(code);
@@ -390,7 +392,10 @@ public final class GameActivity extends Activity implements DisplayManager.Displ
     // ---- the menu, over the standing game ----
 
     private void open(View page) {
+        View at = getCurrentFocus();
+        if (over.getChildCount() > 0 && at != null) over.getChildAt(over.getChildCount() - 1).setTag(at);       // to come back to
         page.setClickable(true);        // taps don't fall through
+        page.setFocusable(false);       // clickable alone would let the page take the focus from what is on it
         over.addView(page, new FrameLayout.LayoutParams(-1, -1));
         for (int i = 0; i < over.getChildCount() - 1; i++) over.getChildAt(i).setVisibility(View.GONE);
         over.setVisibility(View.VISIBLE);
@@ -401,7 +406,8 @@ public final class GameActivity extends Activity implements DisplayManager.Displ
         if (n > 1) {
             over.removeViewAt(n - 1);
             over.getChildAt(n - 2).setVisibility(View.VISIBLE);
-            over.getChildAt(n - 2).requestFocus();
+            Object at = over.getChildAt(n - 2).getTag();
+            if (!(at instanceof View) || !((View) at).requestFocus()) over.getChildAt(n - 2).requestFocus();
             return;
         }
         over.removeAllViews();

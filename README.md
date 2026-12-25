@@ -38,7 +38,16 @@ states, cheats and settings. X (or a long press) on a game opens its options: it
 
 A launcher for games can start one with `dev.twinnative/.LibraryActivity`, the action `android.intent.action.VIEW` and the ROM's `content://` address.
 
+### Where games are kept
+
+Inside the app, or with **Settings > Data > Where games are kept** in a folder of your choice, on the device or an SD card. Each game has a folder there: `game.nds` (the copy),
+`game.twp` (the compiled code), `game.sav`, `states`, `saves` (earlier ones), cheats and settings. Choosing one moves everything over; nothing is deleted before all of it is copied.
+Android asks for "All files access" for this. Compiled code in such a folder is checked before it runs, and compiled again if anything else changed it.
+
 ## Playing
+
+The D-pad or left stick moves through the menus, A chooses and B goes back.
+
 
 Buttons as labelled, the bottom screen by touch, the left stick as the D-pad. All of them can be changed, for all games or one. Back opens the menu.
 

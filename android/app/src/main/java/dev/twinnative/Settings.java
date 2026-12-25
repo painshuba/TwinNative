@@ -99,6 +99,7 @@ final class Settings {
         onOff("clockSync", true, true, "Keep the clock right", "Sets it again after sleep, a save state or rewinding.");
 
         section("Data");
+        action("place", "Where games are kept", "");
         action("folder", "Add a folder of games", "Copies every .nds and .zip in it that isn't here yet.");
         action("backup", "Back up", "Saves, save states, cheats and settings in one .zip. No games.");
         action("restore", "Restore a backup", "The saves here now are kept under Earlier saves.");
@@ -136,6 +137,9 @@ final class Settings {
     }
     int number(String key) { try { return Integer.parseInt(get(key)); } catch (NumberFormatException e) { return 0; } }
     boolean on(String key) { return "1".equals(get(key)); }
+
+    /** Back to normal, except for where the games are. */
+    void reset() { String place = get("place"); own.clear(); set("place", place.isEmpty() ? null : place); }
 
     /** null: back to what applies otherwise. */
     void set(String key, String value) {

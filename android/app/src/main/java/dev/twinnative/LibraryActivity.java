@@ -74,7 +74,7 @@ public final class LibraryActivity extends Activity {
     @Override public void onConfigurationChanged(android.content.res.Configuration c) { super.onConfigurationChanged(c); build(); }
 
     private void say(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
-    private void reload() { games = Game.all(this); build(); }
+    private void reload() { games = Place.reachable(this) ? Game.all(this) : new ArrayList<>(); build(); }
 
     /** The status and navigation bars in the page's colour. */
     static void bars(Window w, Look look) {
@@ -100,7 +100,8 @@ public final class LibraryActivity extends Activity {
         body.setPadding(look.dp(20), look.dp(12), look.dp(20), look.dp(16));
         body.addView(header());
         View focus = null;
-        if (games.isEmpty()) body.addView(nothing(), look.below(28));
+        if (!Place.reachable(this)) body.addView(away(), look.below(28));
+        else if (games.isEmpty()) body.addView(nothing(), look.below(28));
         else {
             Game last = null;
             for (Game g : games) if (g.last > 0 && (last == null || g.last > last.last)) last = g;
@@ -150,6 +151,17 @@ public final class LibraryActivity extends Activity {
         return two;
     }
     private View block(int colour) { View v = new View(this); v.setBackground(look.shape(colour, 3)); return v; }
+
+    private View away() {
+        LinearLayout l = look.column();
+        l.addView(look.text("The games' folder can't be reached", 22, look.text, true));
+        l.addView(look.text(Place.now(this) + (android.os.Environment.isExternalStorageManager() ? " isn't there. If it is on an SD card, put the card in." : " needs Android's “All files access”, which is off."), 15, look.quiet, false), look.below(8));
+        LinearLayout r = look.row();
+        r.addView(look.pill("Look again", true, this::reload));
+        if (!android.os.Environment.isExternalStorageManager()) r.addView(look.pill("Allow access", false, () -> SettingsActivity.access(this)), look.after(8));
+        l.addView(r, look.below(16));
+        return l;
+    }
 
     private View nothing() {
         LinearLayout l = look.column();
@@ -329,7 +341,7 @@ public final class LibraryActivity extends Activity {
             if (code == KeyEvent.KEYCODE_BUTTON_Y) favourite(g); else options(g);
             return true;
         }
-        return super.dispatchKeyEvent(e);
+        return super.dispatchKeyEvent(code == KeyEvent.KEYCODE_BUTTON_A ? Look.as(KeyEvent.KEYCODE_DPAD_CENTER, e) : e);
     }
 
     private void remember(Game g) { focused = g.dir.getName(); }

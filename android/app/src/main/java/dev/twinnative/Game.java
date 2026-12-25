@@ -147,7 +147,13 @@ final class Game {
         boolean any = false;
         for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
             String n = e.getName();
-            if (n.equals("settings.txt")) { write(new File(c.getFilesDir(), n), all(z)); any = true; continue; }
+            if (n.equals("settings.txt")) {            // where the games are is this device's own matter
+                String place = Settings.app(c).get("place");
+                write(new File(c.getFilesDir(), n), all(z));
+                Settings.app(c).set("place", place.isEmpty() ? null : place);
+                any = true;
+                continue;
+            }
             java.util.regex.Matcher m = java.util.regex.Pattern.compile("games/([A-Za-z0-9_-]+)/(states/)?([a-z0-9]+\\.[a-z]+)").matcher(n);        // nothing that could name a place elsewhere
             if (!m.matches() || !(m.group(2) == null ? BACKED.contains(m.group(3)) : m.group(3).matches("([1-8]|quick|auto)\\.(tws|png)"))) continue;
             Game g = new Game(new File(root(c), m.group(1)));
@@ -198,12 +204,11 @@ final class Game {
         Files.move(tmp.toPath(), save().toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
     }
 
-    static File root(Context c) { return new File(c.getFilesDir(), "games"); }
+    static File root(Context c) { return Place.now(c); }
 
     static List<Game> all(Context c) {
         List<Game> out = new ArrayList<>();
-        File[] dirs = root(c).listFiles();
-        if (dirs != null) for (File d : dirs) {
+        for (File d : Place.games(root(c))) {
             Game g = new Game(d);
             if (g.rom().isFile() && g.readBanner()) { g.readMine(); out.add(g); }
         }
@@ -317,14 +322,17 @@ final class Game {
     }
 
     /** Compiles the game if it isn't, or if playing it showed more code. The message to show, "!" first when it failed. */
-    String build(boolean force) {
+    String build(Context c, boolean force) {
+        if (pack().isFile() && !Place.ownCode(c, this)) force = true;
         try {
             boolean more = learn();
             if (!force && !more && pack().isFile()) return "";
         } catch (IOException e) {
             if (!force && pack().isFile()) return "";
         }
-        return Native.build(rom().getPath(), pack().getPath(), learned().getPath());
+        String m = Native.build(rom().getPath(), pack().getPath(), learned().getPath());
+        if (!m.startsWith("!")) Place.compiled(c, this);
+        return m;
     }
 
     String readSaveType() {
@@ -333,7 +341,7 @@ final class Game {
     }
 
     void delete() { delete(dir); }
-    private static void delete(File f) { File[] fs = f.listFiles(); if (fs != null) for (File x : fs) delete(x); f.delete(); }
+    static void delete(File f) { File[] fs = f.listFiles(); if (fs != null) for (File x : fs) delete(x); f.delete(); }
 
     static InputStream open(File f) throws IOException { return new FileInputStream(f); }
 }

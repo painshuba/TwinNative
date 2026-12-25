@@ -8,6 +8,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.LinearLayout;
@@ -93,7 +94,11 @@ final class Look {
     /** A text field with the space a dialog's own text has around it. */
     View field(View v) { LinearLayout l = column(); l.setPadding(dp(20), dp(8), dp(20), 0); l.addView(v); return l; }
 
-    AlertDialog.Builder dialog() { return new AlertDialog.Builder(c, dark ? R.style.DialogDark : R.style.DialogLight); }
+    AlertDialog.Builder dialog() { return new AlertDialog.Builder(c, dark ? R.style.DialogDark : R.style.DialogLight).setOnKeyListener((d, code, e) -> { int k = plain(code); return k != code && ((AlertDialog) d).dispatchKeyEvent(as(k, e)); }); }
+
+    /** A presses and B goes back. Android does that by itself only where the device's own button table says so. */
+    static int plain(int code) { return code == KeyEvent.KEYCODE_BUTTON_A ? KeyEvent.KEYCODE_DPAD_CENTER : code == KeyEvent.KEYCODE_BUTTON_B ? KeyEvent.KEYCODE_BACK : code; }
+    static KeyEvent as(int code, KeyEvent e) { return new KeyEvent(e.getDownTime(), e.getEventTime(), e.getAction(), code, e.getRepeatCount()); }
 
     static String time(long seconds) { return seconds < 60 ? "under a minute" : seconds < 3600 ? seconds / 60 + " min" : seconds / 3600 + " h " + seconds % 3600 / 60 + " min"; }
     static String ago(long then) {

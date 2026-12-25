@@ -115,7 +115,7 @@ final class SettingsView extends LinearLayout {
         LinearLayout words = look.column();
         words.addView(look.text(i.title, 15, look.text, true));
         boolean own = mine && s.has(i.key);
-        String note = own ? "Set for this game. Hold to undo." : i.note;
+        String note = own ? "Set for this game. Hold to undo." : i.key.equals("place") ? s.get("place").isEmpty() ? "Inside the app. Compiled code, saves, states and the games' copies." : s.get("place") : i.note;
         if (!note.isEmpty()) words.addView(look.text(note, 13, own ? look.accent : look.quiet, false));
         r.addView(words, Look.share());
         if (i.kind == Settings.SWITCH) r.addView(toggle(s.on(i.key)), sized(46, 26));
