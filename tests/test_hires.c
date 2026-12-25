@@ -107,6 +107,22 @@ int main(int argc, char **argv) {
     printf("%s in-between frames: %d even steps (mean %.2f, largest %.2f pixels) where the game made 9; %d%% of polygons followed, 3D at %d a second\n", ok ? "  ok  " : "FAILED", steps, at[0] / steps, at[1], pct, fps);
     /* the machine and the picture on their own threads, as in the app, with the options changing */
     { int n = 200, pics = 0; pthread_t th; pthread_create(&th, 0, play, &n); for (int k = 0; k < 400; k++) { o = (HiresOptions){1 + k / 40 % 4, k / 100 % 2 ? 120 : 0, k / 60 % 2}; pics += hires_draw(h, 1000000000 + (s64)k * FR, &o, im); usleep(300); } pthread_join(th, 0); if (pics < 20) { printf("FAILED: %d pictures from a running game\n", pics); bad = 1; } else printf("  ok   %d pictures while the game ran on another thread\n", pics); }
+    /* the 3D layer is kept between frames and drawn ahead: the picture must be the one drawn afresh */
+    {
+        static u32 kept[256 * 192 * 16]; int ahead = 0, same = 1; size_t len = sizeof kept;
+        for (int f = 0; f < 24; f++) {
+            if (f % 3 == 0) scene(f * 0.03 - 0.4, f / 6 % 4);
+            run();
+            o = (HiresOptions){4, 0, 0}; hires_draw(h, due, &o, im);
+            if (im[0].scale == 4) {
+                memcpy(kept, im[0].px, len);
+                o.scale = 2; hires_draw(h, due, &o, im); o.scale = 4; hires_draw(h, due, &o, im);
+                same &= !memcmp(kept, im[0].px, len);
+            }
+            ahead += hires_ahead(h, &o);
+        }
+        if (!same || ahead < 6 || ahead > 10) { printf("FAILED: a kept layer %s, drawn ahead %d times\n", same ? "is right" : "differs", ahead); bad = 1; } else printf("  ok   the 3D layer is kept and drawn ahead: %d times in 24 frames, and always the right one\n", ahead);
+    }
     /* softened 2D and odd moments: nothing to compare, but every size must come out whole */
     for (int q = 1; q <= 8; q++) for (int soft = 0; soft < 2; soft++) { o = (HiresOptions){q, 60 * (q & 1), soft}; run(); hires_draw(h, due - 5 * FR * (q % 3), &o, im); if (im[0].scale % q || im[0].scale > 8 || !im[1].px) { printf("FAILED: %dx softened %d gives %dx\n", q, soft, im[0].scale); bad = 1; } }
     if (dir) {

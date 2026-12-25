@@ -198,20 +198,21 @@ static u32 panel(u32 p) {
 static u32 dim(u32 q, u32 of4) { return 0xFF000000u | ((q & 0xFF00FF) * of4 >> 2 & 0xFF00FF) | ((q & 0xFF00) * of4 >> 2 & 0xFF00); }
 
 static void paint(u32 *bits, int stride, const u32 *src, int scale, int size, int filter, int colours) {
-    static u32 row[SCREEN_W * HIRES_MAX];
+    /* the rows are made in ordinary memory: a display's is quick to write but can be very slow to read */
+    static u32 row[SCREEN_W * HIRES_MAX], line[SCREEN_W * HIRES_MAX * 4], gap[SCREEN_W * HIRES_MAX * 4];
     int k = size / scale, sw = SCREEN_W * scale;
     for (int y = 0; y < SCREEN_H * scale; y++) {
-        u32 *d = bits + (size_t)(y * k) * (size_t)stride;
+        u32 *to = bits + (size_t)(y * k) * (size_t)stride, *d = line;
         const u32 *p = src + y * sw;
         if (colours) { for (int x = 0; x < sw; x++) row[x] = panel(p[x]); p = row; }
         if (k == 1) for (int x = 0; x < sw; x++) d[x] = RGBX(p[x]);
         else for (int x = 0; x < sw; x++) { u32 q = RGBX(p[x]); for (int j = 0; j < k; j++) d[x * k + j] = q; }
         if (filter == GRID) for (int x = size - 1; x < sw * k; x += size) d[x] = dim(d[x], 3);       /* a gap after each of the DS's own pixels */
         int last = filter >= GRID && (y * k + k) % size == 0;
-        for (int j = 1; j < k - last; j++) memcpy(d + (size_t)j * (size_t)stride, d, (size_t)(sw * k) * 4);
+        for (int j = 0; j < k - last; j++) memcpy(to + (size_t)j * (size_t)stride, d, (size_t)(sw * k) * 4);
         if (last) {
-            u32 *g = d + (size_t)(k - 1) * (size_t)stride;
-            for (int x = 0; x < sw * k; x++) g[x] = dim(d[x], filter == GRID ? 3 : 2);
+            for (int x = 0; x < sw * k; x++) gap[x] = dim(d[x], filter == GRID ? 3 : 2);
+            memcpy(to + (size_t)(k - 1) * (size_t)stride, gap, (size_t)(sw * k) * 4);
         }
     }
 }
@@ -334,7 +335,9 @@ static void *present(void *arg) {
         pthread_mutex_unlock(&win_mu);
         s64 t1 = now_ns();
         if (fresh) { pics++; busy += t1 - t0; }
-        if (fresh && on && img[0].scale + img[1].scale > 2 && asked > 1) {
+        int drew = hz;
+        if (on && !atomic_load(&paused)) { HiresOptions o = {size, hz, 0}; drew |= hires_ahead(atomic_load(&hires), &o); t1 = now_ns(); }     /* the next frame's 3D, while the machine makes the rest of it */
+        if (drew && on && img[0].scale + img[1].scale > 2 && asked > 1) {
             double due = 1e9 / (hz ? hz : 60), t = (double)(t1 - t0);
             cost = count++ ? cost + (t - cost) * 0.1 : t;
             if (count > 15 && cost > due * 0.95 && size > 2) { size--; count = 0; wait = wait < 1800 ? wait * 2 : wait; }

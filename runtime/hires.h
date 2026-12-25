@@ -30,6 +30,9 @@ void hires_time(Hires *h, s64 frame_end_ns);    /* before each nds_run_frame: wh
 /* One other thread. Draws the picture for the moment `now` (without smooth: the latest frame) for the top and
  * bottom screen; the pixels stay valid until the next call. 0 when it would be the last one again. */
 int hires_draw(Hires *h, s64 now_ns, const HiresOptions *o, HiresImage out[2]);
+/* The same thread, after hires_draw: the 3D layer of the frame the machine is making now is known already, so it is drawn
+ * while there is time, and that frame's hires_draw finds it done. 1 when it drew something. Nothing to do with smooth. */
+int hires_ahead(Hires *h, const HiresOptions *o);
 /* For the display: 3D frames a second the game makes (0: no 3D), and what share of its polygons were followed. */
 void hires_info(Hires *h, int *fps3d, int *matched_pct);
 

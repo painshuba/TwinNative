@@ -72,6 +72,7 @@ struct Hires {
     pthread_mutex_t mu;             /* the rings and what follows up to here */
     Shot *shot[NSHOT]; Geo *geo[NGEO];
     u32 frame, seq;                 /* the last published frame and list */
+    u32 ahead;                      /* the frame being made, once its 3D state is noted; 0: none */
     u32 rd_frame, rd_geo;           /* what hires_draw reads now: that frame, and lists from rd_geo to rd_geo + 1; 0: nothing */
     /* the machine's thread only */
     Shot *cur; Geo *build;
@@ -89,6 +90,8 @@ struct Hires {
     u32 *out[2], *soft[2], *half;
     s16 match[HPOLYS]; u32 ma, mb; int msum, mall;
     double clock; s64 clock_at; int clock_on;
+    /* what color, pattr and depth hold: nothing (geo 0), or this list drawn with this state at this size */
+    struct { u32 geo; int n; u16 disp3d; u8 regs[0x100]; u32 texver[TEXPG], palver[PALPG]; } have;
     u32 last_frame, last_geo; float last_t; HiresOptions last_o; HiresImage last_img[2]; int fresh;
     atomic_int fps3d, pct;
 };
@@ -164,6 +167,7 @@ void hires_frame(Nds *s, int drawn) {
         if (__builtin_popcount(h->flips & 0xFF) >= 2) { memset(c->lines, 0, sizeof c->lines); c->has3d = 0; }
     }
     pthread_mutex_lock(&h->mu);
+    h->ahead = 0;
     if (c) { c->frame = h->cur_frame; h->frame = h->cur_frame; }
     u32 next = ++h->cur_frame;
     Shot *n = h->shot[next % NSHOT];
@@ -184,6 +188,9 @@ void hires_frame(Nds *s, int drawn) {
     memcpy(n->texver, h->texver, sizeof n->texver); memcpy(n->palver, h->palver, sizeof n->palver);
     memcpy(n->regs, G->regs, sizeof n->regs);
     n->disp3d = G->disp3dcnt;
+    pthread_mutex_lock(&h->mu);
+    h->ahead = n->geo ? next : 0;
+    pthread_mutex_unlock(&h->mu);
 }
 
 int hires_line(Hires *h, int y, HiLine *l) {
@@ -695,6 +702,10 @@ static inline u32 with3d(u32 p, u32 kind, u32 other, u32 ea, u32 eb) {
 
 typedef struct { const Job *J; int screen; int three; } Screen;
 
+static void band_finish(void *a, int k) {
+    const Job *J = a;
+    for (int y = J->hh * k / BANDS; y < J->hh * (k + 1) / BANDS; y++) finish_row(J, y);
+}
 static void band_compose(void *a, int k) {
     const Screen *C = a;
     const Job *J = C->J;
@@ -703,7 +714,6 @@ static void band_compose(void *a, int k) {
     int n = J->n, m = J->m, q = m / n, i0 = C->screen;
     for (int y = H * k / BANDS; y < H * (k + 1) / BANDS; y++) {
         int hi = S->lines[y] && S->screen[y] == i0;
-        if (hi) for (int j = 0; j < n; j++) finish_row(J, y * n + j);
         u32 base[W];
         for (int x = 0; x < W; x++) base[x] = hi ? bright(rgb888(S->without[y * W + x]), S->mbm[y], S->mbf[y]) : S->fb[i0][y * W + x];
         for (int j = 0; j < m; j++) {
@@ -752,19 +762,29 @@ static void soften(Hires *h, const Shot *S, int i) {
     scale2x(h->half, W * 2, H * 2, h->soft[i]);
 }
 
+/* The 3D layer, unless it is there from the last time: a game that makes 20 or 30 of them a second shows each for a few frames. */
+static int layer(Hires *h, Job *J, const Shot *S, const Geo *a, const Geo *b, float t) {
+    int n = J->n;
+    if (!b && h->have.geo == a->seq && h->have.n == n && h->have.disp3d == S->disp3d && !memcmp(h->have.regs, S->regs, sizeof h->have.regs) &&
+        !memcmp(h->have.texver, S->texver, sizeof h->have.texver) && !memcmp(h->have.palver, S->palver, sizeof h->have.palver)) return 0;
+    for (int i = 0; i < 32; i++) J->toon[i] = rgb6(rd16r(S->regs + 0x80 + 2 * i));
+    if (b) match(h, a, b);
+    prepare(h, S, a, b, t, n);
+    pool_run(&h->pool, BANDS, band_draw, J);
+    if (S->disp3d & 0xA0) pool_run(&h->pool, BANDS, band_finish, J);
+    trim(h);
+    h->have.geo = b ? 0 : a->seq; h->have.n = n; h->have.disp3d = S->disp3d;
+    memcpy(h->have.regs, S->regs, sizeof h->have.regs); memcpy(h->have.texver, S->texver, sizeof h->have.texver); memcpy(h->have.palver, S->palver, sizeof h->have.palver);
+    return 1;
+}
+
 static void picture(Hires *h, const Shot *S, const Geo *a, const Geo *b, float t, const HiresOptions *o, HiresImage out[2]) {
     int n = o->scale < 1 ? 1 : o->scale > HIRES_MAX ? HIRES_MAX : o->scale;
     Job J = {.h = h, .s = S, .n = n, .w = W * n, .hh = H * n, .soften = o->soften};
     J.m = !o->soften || n >= 4 ? n : n == 3 ? 6 : 4;
     h->tick++;
     int three = S->has3d && a;
-    if (three) {
-        for (int i = 0; i < 32; i++) J.toon[i] = rgb6(rd16r(S->regs + 0x80 + 2 * i));
-        if (b) match(h, a, b);
-        prepare(h, S, a, b, t, n);
-        pool_run(&h->pool, BANDS, band_draw, &J);
-        trim(h);
-    }
+    if (three) layer(h, &J, S, a, b, t);
     for (int i = 0; i < 2; i++) {
         int mine = 0;
         for (int y = 0; y < H; y++) mine |= S->lines[y] && S->screen[y] == i;
@@ -840,4 +860,21 @@ int hires_draw(Hires *h, s64 now, const HiresOptions *o, HiresImage out[2]) {
     return 1;
 }
 
+int hires_ahead(Hires *h, const HiresOptions *o) {
+    if (o->smooth) return 0;
+    pthread_mutex_lock(&h->mu);
+    const Shot *S = h->ahead ? h->shot[h->ahead % NSHOT] : 0;
+    const Geo *a = S ? h->geo[S->geo % NGEO] : 0;
+    if (!a || a->seq != S->geo || !a->first) { pthread_mutex_unlock(&h->mu); return 0; }
+    h->rd_frame = h->ahead; h->rd_geo = a->seq;
+    pthread_mutex_unlock(&h->mu);
+    int n = o->scale < 1 ? 1 : o->scale > HIRES_MAX ? HIRES_MAX : o->scale;
+    Job J = {.h = h, .s = S, .n = n, .w = W * n, .hh = H * n};
+    h->tick++;
+    int drew = layer(h, &J, S, a, 0, 0);
+    pthread_mutex_lock(&h->mu);
+    h->rd_frame = h->rd_geo = 0;
+    pthread_mutex_unlock(&h->mu);
+    return drew;
+}
 void hires_info(Hires *h, int *fps, int *pct) { *fps = atomic_load(&h->fps3d); *pct = atomic_load(&h->pct); }
