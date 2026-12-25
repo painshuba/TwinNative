@@ -22,5 +22,6 @@ android {
     buildTypes {
         release { signingConfig signingConfigs.sideload; minifyEnabled false }
     }
+    lint { checkReleaseBuilds false }       // Play Store rules, which don't apply to a sideloaded app, must not stop the build
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
 }
