@@ -59,7 +59,7 @@ final class Settings {
         onOff("autoLoad", false, true, "Continue where you left", "Starts from the state above. The game's own save goes back with it.");
         list("stats", "0", false, "Show speed", "", "0", "Off", "1", "Frames a second", "2", "Everything");
 
-        section("Screens");
+        section("Graphics");
         list("scale", "1", true, "3D resolution", "Higher is sharper and takes more of the processor.", "1", "1x, as on the DS", "2", "2x", "3", "3x", "4", "4x", "5", "5x", "6", "6x");
         list("smooth", "0", true, "Frame rate", "Draws frames between the game's own. The game keeps its speed.", "0", "The game's own", "60", "Up to 60 fps", "120", "Up to 120 fps");
         list("filter", "sharp", true, "Filter", "", "sharp", "Sharp pixels", "smooth", "Smooth", "grid", "LCD grid", "lines", "Scanlines");

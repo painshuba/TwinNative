@@ -54,14 +54,14 @@ Buttons as labelled, the bottom screen by touch, the left stick as the D-pad. Al
 version of TwinNative, so the game's own save is the one to rely on. **Cheats** are Action Replay codes. The program of a game is compiled beforehand, so codes that
 rewrite it, not its data, may do nothing.
 
-**Screens** can be enlarged at 4:3, by whole pixels or to fill the display; moved up or down on each display; and with one display laid out side by side,
+**Graphics**: the screens can be enlarged at 4:3, by whole pixels or to fill the display; moved up or down on each display; and with one display laid out side by side,
 one large, one above the other, or one at a time. Filters: sharp, smooth, LCD grid, scanlines, and the DS's paler colours.
 
 **Console** is what games see of its owner: name, message, language, birthday, colour, and a clock that can run ahead or behind.
 
 ## Picture
 
-**Settings > Screens**, also in the menu while a game stands behind it:
+**Settings > Graphics**, also in the menu while a game stands behind it:
 
 - **3D resolution**, 1x to 6x. The 3D scene is drawn again from the game's own models, not stretched. 2D graphics (text, menus, sprites) stay at the DS's resolution.
 - **Frame rate.** A DS game counts frames, so running it at more of them would speed it up. "Smooth" keeps its speed and draws moments between two

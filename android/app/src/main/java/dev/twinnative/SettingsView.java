@@ -34,7 +34,7 @@ final class SettingsView extends LinearLayout {
         super(look.c);
         this.look = look; this.all = all; this.game = game; this.both = both; this.changed = changed; this.action = action;
         mine = game != null && !both;
-        section = mine ? "Screens" : "General";
+        section = mine ? "Graphics" : "General";
         boolean broad = getResources().getConfiguration().screenWidthDp >= 560;
         setOrientation(broad ? HORIZONTAL : VERTICAL);
         tabs = new LinearLayout(look.c);
@@ -88,7 +88,7 @@ final class SettingsView extends LinearLayout {
         if (both) {
             LinearLayout r = look.row();
             r.addView(look.pill("All games", !mine, () -> { mine = false; go(section); }));
-            r.addView(look.pill("Only this game", mine, () -> { mine = true; if (Settings.SECTIONS.get(section).stream().noneMatch(this::shows)) section = "Screens"; go(section); }), look.after(8));
+            r.addView(look.pill("Only this game", mine, () -> { mine = true; if (Settings.SECTIONS.get(section).stream().noneMatch(this::shows)) section = "Graphics"; go(section); }), look.after(8));
             LinearLayout.LayoutParams p = Look.wide(); p.bottomMargin = look.dp(12);
             page.addView(r, p);
         }
