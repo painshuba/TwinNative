@@ -78,7 +78,10 @@ one large, one above the other, or one at a time. Filters: sharp, smooth, LCD gr
   of its 3D frames instead, up to 60 or 120 a second. The picture is then later by one of the game's 3D frames (about 1/30 s in a 30 fps game).
 - **Lower it when needed** takes a smaller resolution while a scene would not run smoothly at the chosen one. Above 6x more is drawn than the Thor's screens can
   show; it still makes edges cleaner.
+- **Textures**: the pictures on 3D shapes (ground, trees, walls) as they are, smooth, or smooth with crisp outlines. Needs the graphics chip and shows from 2x on.
 - **Soften 2D graphics** rounds off their stairs (Scale2x).
+- **Screen shader**: LCD panel, CRT television, glow, vivid, sharpen, old handheld, or your own shader, at 25 to 100% strength, on both screens or one. It covers
+  2D and 3D alike, at the display's own resolution, and takes the filter's place. Needs the graphics chip.
 
 - **3D is drawn by** the graphics chip (OpenGL ES 3 with shader framebuffer fetch, which Adreno chips have) or the processor. The chip's version (`runtime/hires_gl.c`) follows the
   processor's arithmetic: over random scenes with everything a DS polygon can be, about 0.03% of pixels differ. Without such a chip, or if anything goes wrong, the processor draws.
@@ -88,6 +91,19 @@ shortened without changing the pitch.
 
 Games that show 3D on both
 screens at once keep the DS's picture.
+
+### Your own shader
+
+**Settings > Data > Choose your own shader** takes a text file with one GLSL ES 3 function, then pick it under Screen shader. Either
+
+```glsl
+vec3 effect(vec2 uv) {              // uv: 0 to 1 across the screen
+    return at(uv).rgb * (0.9 + 0.1 * sin(uv.y * from.y * 6.283));
+}
+```
+
+with `at(uv)` for the picture, `from` for its size in pixels, `to` for the display's and `time` in seconds; or a Shadertoy-style `mainImage` that reads only
+`iChannel0`. RetroArch's shaders (.slang, .glslp) are a different format and do not load. What is wrong with a shader shows under "Show speed: Everything", and the game goes on without it.
 
 ## On the AYN Thor
 
@@ -105,7 +121,7 @@ screens at once keep the DS's picture.
 
 - At 1x, and with the processor chosen, 3D is drawn by the CPU. High resolutions then cost battery and may be too much for busy scenes.
 - No Wi-Fi or local multiplayer, no DSi-only games, and the microphone only knows blowing.
-- No RetroAchievements, custom shaders, on-screen buttons, or import of cheat databases.
+- No RetroAchievements, RetroArch shader presets, on-screen buttons, or import of cheat databases.
 - Timing is approximate (one cycle an instruction).
 - Copy-protection checks in retail games are untested.
 

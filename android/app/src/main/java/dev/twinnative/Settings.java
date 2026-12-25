@@ -64,6 +64,10 @@ final class Settings {
         list("scale", "1", true, "3D resolution", "From 2x on. Higher is sharper and takes more power.", "1", "1x, as on the DS", "2", "2x", "3", "3x", "4", "4x", "5", "5x", "6", "6x", "7", "7x", "8", "8x");
         onOff("adapt", true, true, "Lower it when needed", "A smaller 3D resolution for scenes that would not run smoothly, and back up after them.");
         list("smooth", "0", true, "Frame rate", "Draws frames between the game's own. The game keeps its speed.", "0", "The game's own", "60", "Up to 60 fps", "120", "Up to 120 fps");
+        list("textures", "0", true, "Textures", "The pictures on 3D shapes. From 2x on, drawn by the graphics chip.", "0", "Original pixels", "1", "Smooth", "2", "Smooth, with crisp outlines");
+        list("effect", "0", true, "Screen shader", "Over 2D and 3D alike, by the graphics chip. Takes the place of the filter below.", "0", "None", "1", "LCD panel", "2", "CRT television", "3", "Glow", "4", "Vivid", "5", "Sharpen", "6", "Old handheld", "7", "Your own shader");
+        list("strength", "100", true, "Shader strength", "", "25", "25%", "50", "50%", "75", "75%", "100", "100%");
+        list("effectOn", "0", true, "Shader on", "", "0", "Both screens", "1", "The top screen", "2", "The bottom screen");
         list("filter", "sharp", true, "Filter", "", "sharp", "Sharp pixels", "smooth", "Smooth", "grid", "LCD grid", "lines", "Scanlines");
         onOff("soften", false, true, "Soften 2D graphics", "Rounds off the stairs in sprites and text.");
         onOff("colours", false, true, "DS colours", "Paler, like the console's own panels.");
@@ -104,6 +108,7 @@ final class Settings {
         section("Data");
         action("place", "Where games are kept", "");
         action("folder", "Add a folder of games", "Copies every .nds and .zip in it that isn't here yet.");
+        action("shader", "Choose your own shader", "A text file with a GLSL shader, for Graphics > Screen shader.");
         action("backup", "Back up", "Saves, save states, cheats and settings in one .zip. No games.");
         action("restore", "Restore a backup", "The saves here now are kept under Earlier saves.");
         action("reset", "Reset all settings", "Not the settings of single games.");
@@ -111,6 +116,12 @@ final class Settings {
     }
     private static String[] months() { String[] m = {"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"}, o = new String[24]; for (int i = 0; i < 12; i++) { o[2 * i] = "" + (i + 1); o[2 * i + 1] = m[i]; } return o; }
     private static String[] days() { String[] o = new String[62]; for (int i = 0; i < 31; i++) o[2 * i] = o[2 * i + 1] = "" + (i + 1); return o; }
+
+    static final int OWN_EFFECT = 7;
+    static File ownEffectFile(Context c) { return new File(c.getFilesDir(), "shader.glsl"); }
+    static String ownEffect(Context c) {
+        try { return ownEffectFile(c).isFile() ? new String(Files.readAllBytes(ownEffectFile(c).toPath()), java.nio.charset.StandardCharsets.UTF_8) : null; } catch (IOException e) { return null; }
+    }
 
     static Item item(String key) { return ALL.get(key); }
 

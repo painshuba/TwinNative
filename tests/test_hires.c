@@ -106,7 +106,7 @@ int main(int argc, char **argv) {
                 o.gpu = 1; hires_draw(h, due, &o, im);
                 chip = hires_gpu(h, &ms, &name);
                 if (chip < 0) break;
-                if (!im[t].gpu || im[t].scale != m || !hires_paint(h, t, m, 0, 0, 0, 0, gpu, w)) { printf("FAILED: %s: no picture from the graphics chip at %dx\n", c[i].name, m); bad = 1; break; }
+                if (!im[t].gpu || im[t].scale != m || !hires_paint(h, &(HiresPaint){.screen = t, .size = m, .out = gpu, .stride = w})) { printf("FAILED: %s: no picture from the graphics chip at %dx\n", c[i].name, m); bad = 1; break; }
                 int off = 0; for (int q = 0; q < w * hh; q++) { u32 g = gpu[q], v = (g & 0xFF) << 16 | (g & 0xFF00) | (g >> 16 & 0xFF); off += far_off(v, cpu[q], 4); gpu[q] = v; }
                 double d = 100.0 * off / (w * hh); all += d; if (d > worst) { worst = d; snprintf(what, sizeof what, "%dx", 1 + k); }
                 if (dir && k == 3) { char nm[40]; snprintf(nm, sizeof nm, "%s_gpu", c[i].name); ppm(dir, nm, (HiresImage){gpu, m}); snprintf(nm, sizeof nm, "%s_cpu", c[i].name); ppm(dir, nm, (HiresImage){cpu, m}); }
@@ -146,13 +146,49 @@ int main(int argc, char **argv) {
                 int mm = im[t & 1].scale, w = 256 * mm, hh = 192 * mm; if (t > 1) continue;
                 memcpy(cpu, im[t].px, (size_t)(w * hh) * 4); o.gpu = 1; hires_draw(h, due, &o, im);
                 if (!im[t].gpu) { if (o.scale > 1) { printf("FAILED: scene %d not from the graphics chip\n", q); bad = 1; } continue; }
-                hires_paint(h, t, mm, 0, 0, 0, 0, gpu, w);
+                hires_paint(h, &(HiresPaint){.screen = t, .size = mm, .out = gpu, .stride = w});
                 int off = 0, some = 0; for (int i = 0; i < w * hh; i++) { u32 g = gpu[i], v = (g & 0xFF) << 16 | (g & 0xFF00) | (g >> 16 & 0xFF); off += far_off(v, cpu[i], 4); some += cpu[i] != cpu[0]; gpu[i] = v; }
                 double d = 100.0 * off / (w * hh); all += d; n++; drawn += some > w * hh / 4; if (d > worst) { worst = d; at = q; if (dir) { ppm(dir, "random_gpu", (HiresImage){gpu, mm}); ppm(dir, "random_cpu", (HiresImage){cpu, mm}); } }
             }
             int ok = n > 100 && drawn > n * 3 / 4 && all / n < 1.0 && worst < 5.0; bad |= !ok;
             printf("%s %d random scenes: %.3f%% of pixels differ, at most %.2f%% (scene %d, 3D control %d)%s\n", ok ? "  ok  " : "FAILED", n, n ? all / n : 0, worst, at, at & 7, part);
             memcpy(s->vramcnt, keep, 4); memcpy(s->vram, old, sizeof old); nds_remap(s); io32(0x350, 0x3F000000); io16(0x354, 0x7FFF); io16(0x340, 0);
+        }
+        /* smoothed textures: a square of a sheet whose other squares are pink must not catch any of it */
+        if (chip > 0) {
+            static u8 old[0x400]; memcpy(old, vram_texslot[0], sizeof old); static u32 sharp[1024 * 768];
+            io16(0x60, 0x01); io16(0x50, 0); io16(0x6C, 0);
+            for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x += 2) { int in = x >= 8 && x < 24 && y >= 8 && y < 24; vram_texslot[0][(y * 32 + x) / 2] = in ? (x / 4 + y / 4) & 1 ? 0x11 : 0x22 : 0x44; }
+            for (int f = 0; f < 4; f++) {
+                gx(0x10, 0); double p = 1.6, m[16] = {p * .75, 0, 0, 0, 0, p, 0, 0, 0, 0, -1.02, -1, 0, 0, -0.4, 0}; mtx(m); gx(0x10, 2); gx(0x15, 0); gx(0x60, 0xBFFF0000);
+                gx(0x2A, texparam(0, 3, 2, 2, 0)); gx(0x2B, 0); gx(0x29, 0x1F0000 | 0xC0 | 1u << 24); gx(0x40, 1); gx(0x20, 0x7FFF);
+                uv(8, 24); vtx(-1, -1, -3); uv(24, 24); vtx(1, -1, -3); uv(24, 8); vtx(1, 1, -3); uv(8, 8); vtx(-1, 1, -3); gx(0x50, 0); run();
+            }
+            for (int k = 0; k < 3; k++) {
+                HiresOptions o = {4, 0, 0, 1, k}; HiresImage im[2]; int t, pink = 0, off = 0; hires_draw(h, due, &o, im);
+                for (t = 0; t < 1; t++) if (im[t].gpu && im[t].scale == 4) break;
+                int got = hires_paint(h, &(HiresPaint){.screen = t, .size = 4, .out = gpu, .stride = 1024});
+                for (int q = 0; q < 1024 * 768; q++) { u32 g = gpu[q]; int red = (int)(g & 255), green = (int)(g >> 8 & 255); pink += red > green + 24; off += far_off(g, sharp[q], 12); }
+                if (!k) memcpy(sharp, gpu, sizeof sharp);
+                int ok = got && !pink && (!k || (off > (k == 1 ? 5000 : 500) && off < 400000)); bad |= !ok;
+                printf("%s textures %d: %d pixels of the neighbouring picture, %d changed\n", ok ? "  ok  " : "FAILED", k, pink, k ? off : 0);
+            }
+            memcpy(vram_texslot[0], old, sizeof old);
+            /* effects, over a picture of the processor's: each draws, and at strength 0 changes little */
+            static u32 flat[256 * 192]; for (int q = 0; q < 256 * 192; q++) flat[q] = 0xFF000000 | (u32)(q % 256) << 16 | (u32)(q / 256) << 8 | (((q / 8 + q / 2048) & 1) ? 0xC0 : 0x20);
+            const char *own[3] = {"vec3 effect(vec2 uv) { return at(uv).bgr * (0.9 + 0.1 * sin(uv.y * from.y * 6.283 + time) * to.x / to.x); }", "float luma(vec3 c) { return c.g; }\nvec3 at(vec2 p) { return vec3(p, luma(vec3(0.0))); }\nvoid mainImage(out vec4 c, in vec2 p) { c = vec4(1.0 - texture(iChannel0, p / iResolution.xy).rgb, 1.0); }", "vec3 effect(vec2 uv) { return nonsense; }"};
+            for (int k = 1; k < 10; k++) {
+                int e = k > 7 ? 7 : k; if (k >= 7) hires_own_effect(h, own[k - 7]);
+                HiresPaint p = {.screen = 0, .px = flat, .scale = 1, .size = 1, .effect = e, .strength = 1, .w = 800, .h = 600, .out = gpu, .stride = 1024};
+                memset(gpu, 0, sizeof gpu); int can = hires_effect(h, e), got = can && hires_paint(h, &p); double far = 0, base = 0;
+                for (int y = 0; y < 600; y++) for (int x = 0; x < 800; x++) { u32 g = gpu[y * 1024 + x], f = flat[y * 192 / 600 * 256 + x * 256 / 800]; far += abs((int)(g & 255) - (int)(f >> 16 & 255)) + abs((int)(g >> 16 & 255) - (int)(f & 255)); }
+                p.strength = 0; if (can) hires_paint(h, &p);
+                for (int y = 0; y < 600; y++) for (int x = 0; x < 800; x++) { u32 g = gpu[y * 1024 + x], f = flat[y * 192 / 600 * 256 + x * 256 / 800]; base += abs((int)(g & 255) - (int)(f >> 16 & 255)); }
+                far /= 960000; base /= 480000;
+                int ok = k == 9 ? !can && hires_effect_error(h)[0] : got && !hires_effect_error(h)[0] && far > (k >= 7 ? 40 : 0.5) && base < 6; bad |= !ok;
+                printf("%s effect %d%s: %s, changes %.1f, at strength 0 %.1f%s\n", ok ? "  ok  " : "FAILED", e, k == 9 ? " (a faulty one)" : "", got ? "drawn" : "refused", far, base, k != 9 && hires_effect_error(h)[0] ? hires_effect_error(h) : "");
+            }
+            hires_own_effect(h, 0);
         }
         if (chip > 0) printf("       (%s)\n", name);
     }

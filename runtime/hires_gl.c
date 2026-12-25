@@ -20,7 +20,7 @@ typedef unsigned GLenum, GLuint; typedef int GLint; typedef void *P;
     X(void, glCompileShader, GLuint) X(void, glGetShaderiv, GLuint, GLenum, int *) X(void, glGetShaderInfoLog, GLuint, int, int *, char *) \
     X(GLuint, glCreateProgram, void) X(void, glAttachShader, GLuint, GLuint) X(void, glLinkProgram, GLuint) X(void, glGetProgramiv, GLuint, GLenum, int *) \
     X(void, glGetProgramInfoLog, GLuint, int, int *, char *) X(void, glUseProgram, GLuint) X(int, glGetUniformLocation, GLuint, const char *) \
-    X(void, glUniform1i, int, int) X(void, glUniform4i, int, int, int, int, int) X(void, glUniform4uiv, int, int, const u32 *) \
+    X(void, glUniform1i, int, int) X(void, glUniform4f, int, float, float, float, float) X(void, glDeleteProgram, GLuint) X(void, glDeleteShader, GLuint) X(void, glUniform4i, int, int, int, int, int) X(void, glUniform4uiv, int, int, const u32 *) \
     X(void, glGenTextures, int, GLuint *) X(void, glDeleteTextures, int, const GLuint *) X(void, glBindTexture, GLenum, GLuint) X(void, glActiveTexture, GLenum) \
     X(void, glTexStorage2D, GLenum, int, GLenum, int, int) X(void, glTexSubImage2D, GLenum, int, int, int, int, int, GLenum, GLenum, const void *) X(void, glTexParameteri, GLenum, GLenum, int) \
     X(void, glPixelStorei, GLenum, int) X(void, glGenFramebuffers, int, GLuint *) X(void, glDeleteFramebuffers, int, const GLuint *) X(void, glBindFramebuffer, GLenum, GLuint) \
@@ -42,7 +42,7 @@ GLFUNCS EGLFUNCS EXTFUNCS
 #undef X
 static void (*buffer_keep)(P), (*buffer_drop)(P);
 
-enum { T_TEX, T_PAL, T_COLOR, T_INFO, T_COLOR2, T_WITHOUT, T_OTHER, T_KIND, T_LINES, T_FB, T_SOFT, T_COPY, NT };
+enum { T_TEX, T_PAL, T_COLOR, T_INFO, T_COLOR2, T_WITHOUT, T_OTHER, T_KIND, T_LINES, T_FB, T_SOFT, T_COPY, T_PIC0, T_PIC1, NT };
 #define NTARGET 16
 struct Gl {
     P dpy, ctx, sur;
@@ -50,13 +50,17 @@ struct Gl {
     int straight, timer;                /* drawing into the display's buffers works; so do the timer queries */
     GLuint layer, finish, compose, vao, none, vbo, t[NT], fbo, fbo2, fbocopy;
     int at_layer[4], at_finish[4], at_compose[4];
-    int n, copy, finished;              /* the size the layer's textures have, and the copy target; the layer's colours are in T_COLOR2 */
+    int n, finished;                    /* the size the layer's textures have; the layer's colours are in T_COLOR2 */
     u32 texver[512], palver[128];
     int first;
     GlFrame f; int fn;                  /* m, and the layer's n, of the last gl_frame */
     u32 lines[192 * 2]; u8 keb[256 * 192 * 4];
     struct { P b, image; GLuint tex, fbo; u32 used; } target[NTARGET];
     u32 paints;
+    struct { GLuint p; int at[3], bad; } fx[EF_COUNT];
+    char *own, fault[300];              /* the player's effect, and what is wrong with one */
+    int pic[2]; GLuint fbopic[2];       /* scale of the pictures effects are made from */
+    int cw, ch;                         /* the copy target's size */
     GLuint q[8]; u32 qn, qread; double ms, sum; int open;
 };
 
@@ -64,9 +68,9 @@ struct Gl {
 #define HEAD "#version 300 es\n"
 #define PREC "precision highp float; precision highp int; precision highp usampler2D; precision highp sampler2D;\n"
 static const char vs_layer[] = HEAD PREC
-    "layout(location=0) in vec2 p; layout(location=1) in vec4 l0; layout(location=2) in vec4 l1; layout(location=3) in vec4 r0; layout(location=4) in vec4 r1; layout(location=5) in uvec4 f; uniform ivec4 size;\n"
-    "out vec4 L0; out vec4 L1; out vec4 R0; out vec4 R1; flat out uvec4 poly;\n"
-    "void main() { gl_Position = vec4(p / vec2(size.xy) * 2.0 - 1.0, 0.0, 1.0); L0 = l0; L1 = l1; R0 = r0; R1 = r1; poly = f; }\n";
+    "layout(location=0) in vec2 p; layout(location=1) in vec4 l0; layout(location=2) in vec4 l1; layout(location=3) in vec4 r0; layout(location=4) in vec4 r1; layout(location=5) in uvec4 f; layout(location=6) in uvec2 g; uniform ivec4 size;\n"
+    "out vec4 L0; out vec4 L1; out vec4 R0; out vec4 R1; flat out uvec4 poly; flat out uvec2 box;\n"
+    "void main() { gl_Position = vec4(p / vec2(size.xy) * 2.0 - 1.0, 0.0, 1.0); L0 = l0; L1 = l1; R0 = r0; R1 = r1; poly = f; box = g; }\n";
 static const char vs_all[] = HEAD "void main() { gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0); }\n";
 
 /* C: r, g, b (6 bits) and alpha (5). D: the depth's float as bits; polygon number, translucent number << 6, marks as in hires.c. */
@@ -77,7 +81,7 @@ static const char vs_all[] = HEAD "void main() { gl_Position = vec4(gl_VertexID 
     "float depth24(uint d) { d &= 0x7FFFu; return float(d * 0x200u + ((d + 1u) / 0x8000u) * 0x1FFu); }\n" \
     "const uint TRANS = 0x1000u, FOG = 0x2000u, EDGE = 0x4000u, STENCIL = 0x8000u;\n"
 static const char fs_layer[] = HEAD "#extension GL_EXT_shader_framebuffer_fetch : require\n" PREC
-    "in vec4 L0; in vec4 L1; in vec4 R0; in vec4 R1; flat in uvec4 poly; uniform ivec4 size; uniform usampler2D tx, pl;\n"
+    "in vec4 L0; in vec4 L1; in vec4 R0; in vec4 R1; flat in uvec4 poly; flat in uvec2 box; uniform ivec4 size; uniform int smoothing; uniform usampler2D tx, pl;\n"
     "layout(location=0) inout uvec4 C; layout(location=1) inout uvec4 D;\n" COMMON
     "uint T8(uint a) { return texelFetch(tx, ivec2(a & 1023u, (a >> 10) & 511u), 0).r; }\n"
     "uint P16(uint a) { a = (a >> 1) & 0xFFFFu; return texelFetch(pl, ivec2(a & 511u, a >> 9), 0).r; }\n"
@@ -102,7 +106,35 @@ static const char fs_layer[] = HEAD "#extension GL_EXT_shader_framebuffer_fetch 
     "    if (fmt == 2u) v = (T8(base + (i >> 2)) >> ((i & 3u) * 2u)) & 3u; else if (fmt == 3u) v = (T8(base + (i >> 1)) >> ((i & 1u) * 4u)) & 15u; else v = T8(base + i);\n"
     "    return v == 0u && t0 ? uvec4(0u) : uvec4(rgb6(P16(pb + v * 2u)), 31u);\n"
     "}\n"
-    "uint along(float c, uint sz, bool rep, bool flip) { int x = int(floor(c)), n = int(sz); if (!rep) return uint(clamp(x, 0, n - 1)); if (!flip) return uint(x & (n - 1)); x &= 2 * n - 1; return uint(x < n ? x : 2 * n - 1 - x); }\n"
+    "uint along(int x, uint sz, bool rep, bool flip) { int n = int(sz); if (!rep) return uint(clamp(x, 0, n - 1)); if (!flip) return uint(x & (n - 1)); x &= 2 * n - 1; return uint(x < n ? x : 2 * n - 1 - x); }\n"
+    "int near(int x, uint b) { return clamp(x, int(b << 16) >> 16, int(b) >> 16); }\n"
+    "uvec4 tap(ivec2 q) { uint tex = poly.y; return texel(tex, poly.z, along(q.x, 8u << ((tex >> 20) & 7u), (tex & 0x10000u) != 0u, (tex & 0x40000u) != 0u), along(q.y, 8u << ((tex >> 23) & 7u), (tex & 0x20000u) != 0u, (tex & 0x80000u) != 0u)); }\n"
+    "uvec4 hop(ivec2 q) { return tap(ivec2(near(q.x, box.x), near(q.y, box.y))); }\n"
+    "float apart(uvec4 a, uvec4 b) { if ((a.a == 0u) != (b.a == 0u)) return 64.0; if (a.a == 0u) return 0.0; vec3 d = abs(vec3(a.rgb) - vec3(b.rgb)); return d.r * 0.6 + d.g + d.b * 0.4; }\n"
+    /* Between the four texels around: see-through ones lend no colour, and a texture that knows only solid and see-through keeps to that. */
+    "uvec4 smoothed(vec2 st, bool crisp, float px) {\n"
+    "    vec2 u = st - 0.5, f = fract(u); ivec2 i = ivec2(floor(u)); vec2 e = crisp ? f * f * (3.0 - 2.0 * f) : f;\n"
+    "    uvec4 T[4]; T[0] = hop(i); T[1] = hop(i + ivec2(1, 0)); T[2] = hop(i + ivec2(0, 1)); T[3] = hop(i + ivec2(1, 1));\n"
+    "    vec4 w = vec4((1.0 - e.x) * (1.0 - e.y), e.x * (1.0 - e.y), (1.0 - e.x) * e.y, e.x * e.y);\n"
+    "    int m = (f.x < 0.5 ? 0 : 1) + (f.y < 0.5 ? 0 : 2); uvec4 own = T[m]; vec4 k = w;\n"
+    "    if (crisp) for (int j = 0; j < 4; j++) k[j] *= 1.0 / (1.0 + pow(apart(T[j], own) / 9.0, 4.0));\n"
+    "    float al = 0.0, sum = 0.0, all = 0.0; vec3 c = vec3(0.0);\n"
+    "    for (int j = 0; j < 4; j++) { float a = float(T[j].a); al += w[j] * a; all += k[j] * a; c += vec3(T[j].rgb) * k[j] * a; }\n"
+    "    c = all > 0.0 ? c / all : vec3(own.rgb);\n"
+    "    if (crisp) {\n"                                                       /* a stair's corner goes to the texels on both its sides when they agree: outlines run slantwise */
+    "        ivec2 s = ivec2(m & 1, m >> 1); uvec4 h = T[m ^ 1], v = T[m ^ 2]; ivec2 o = i + s, d = s * 2 - 1;\n"
+    "        if (apart(h, v) < 7.0 && apart(h, own) > 12.0) {\n"
+    "            uvec4 h2 = hop(o + ivec2(d.x, 0)), v2 = hop(o + ivec2(0, d.y));\n"
+    "            if (apart(h2, h) > 7.0 || apart(v2, v) > 7.0) {\n"
+    "                vec2 q = abs(f - vec2(s)); float t = smoothstep(0.5 - px, 0.5 + px, q.x + q.y);\n"         /* q: from the texel's middle, up to a half each way */
+    "                if (h.a == 0u || own.a == 0u) al = mix(float(own.a), float(h.a), t); else al = float(own.a);\n"
+    "                c = own.a == 0u ? vec3(h.rgb) : h.a == 0u ? c : mix(c, vec3(h.rgb), t);\n"
+    "            } else if ((h.a == 0u) != (own.a == 0u)) al = float(own.a);\n"
+    "        } else if (apart(h, own) >= 64.0 || apart(v, own) >= 64.0) al = float(own.a);\n"
+    "    }\n"
+    "    uint fmt = (poly.y >> 26) & 7u, a = fmt == 1u || fmt == 6u ? uint(al + 0.5) : al >= 15.5 ? 31u : 0u;\n"
+    "    return uvec4(min(uvec3(c + 0.5), uvec3(63u)), a);\n"
+    "}\n"
     "uvec3 modulate(uvec3 t, uvec3 c) { return ((t + 1u) * (c + 1u) - 1u) >> 6; }\n"
     "void main() {\n"
     "    uint attr = poly.x, tex = poly.y, flags = poly.w, disp = uint(size.z), pa = D.y;\n"
@@ -117,13 +149,14 @@ static const char fs_layer[] = HEAD "#extension GL_EXT_shader_framebuffer_fetch 
     "    }\n"
     "    float span = R1.w - L1.w, across = span > 1e-5 ? clamp((gl_FragCoord.x - L1.w) / span, 0.0, 1.0) : 0.0; vec4 a = mix(L0, R0, across), b = mix(L1, R1, across);\n"      /* z, iw, r, g; b, s, t */
     "    float w = 1.0 / a.y, d = (flags & 4u) != 0u ? w : a.x, old = uintBitsToFloat(D.x);\n"
+    "    vec2 st = b.yz * w, gx = dFdx(st), gy = dFdy(st); float grain = sqrt(max(dot(gx, gx), dot(gy, gy)));\n"          /* texels a pixel */
     "    if ((attr & 0x4000u) != 0u ? !(d + 512.0 >= old && d <= old + 512.0) : !(d < old)) discard;\n"
     "    if ((flags & 2u) != 0u) { D.y = pa | STENCIL; return; }\n"
     "    uvec3 c = min(uvec3(max(vec3(a.zw, b.x) * w + 0.004, 0.0)), uvec3(63u));\n"
     "    uint mode = (attr >> 4) & 3u, al = (flags & 1u) != 0u ? 31u : (attr >> 16) & 31u, id = (attr >> 24) & 63u;\n"
     "    if (mode == 2u) c = rgb6(R16(0x80u + 2u * (c.r >> 1)));\n"
     "    if ((flags & 16u) != 0u) {\n"
-    "        uvec4 T = texel(tex, poly.z, along(b.y * w, 8u << ((tex >> 20) & 7u), (tex & 0x10000u) != 0u, (tex & 0x40000u) != 0u), along(b.z * w, 8u << ((tex >> 23) & 7u), (tex & 0x20000u) != 0u, (tex & 0x80000u) != 0u));\n"
+    "        uvec4 T = smoothing != 0 && grain < 0.75 ? smoothed(st, smoothing == 2, clamp(grain * 0.7, 0.02, 0.5)) : tap(ivec2(floor(st)));\n"      /* smaller texels than that are not seen one by one */
     "        if (mode == 1u) { uint k = x6(T.a); if (T.a == 31u) c = T.rgb; else if (T.a != 0u) c = (T.rgb * k + c * (63u - k)) / 64u; }\n"
     "        else {\n"
     "            if (T.a == 0u) discard;\n"
@@ -195,11 +228,51 @@ static const char fs_compose[] = HEAD PREC "uniform ivec4 size, how; uniform usa
     "    O = vec4(vec3(c) / 255.0, 1.0);\n"
     "}\n";
 
+/* ---- effects: a second pass over the finished picture ----
+ * at(uv): the picture's colour, with whole pixels kept sharp; uv 0 to 1, from the top left. cell: how far into which DS pixel. */
+static const char fs_effect[] = HEAD PREC "uniform sampler2D pic; uniform vec4 to, from; uniform ivec4 opt; layout(location=0) out vec4 O;\n"
+    "vec3 panel(vec3 c) { return opt.y == 0 ? c : vec3(dot(c, vec3(.8125, .15625, .03125)), dot(c, vec3(.078125, .796875, .125)), dot(c, vec3(.09375, .140625, .703125))); }\n"
+    "vec3 at(vec2 uv) { vec2 p = uv * from.xy, r = max(to.xy / from.xy, 1.0), f = fract(p) - 0.5; p = floor(p) + 0.5 + sign(f) * max(abs(f) - (0.5 - 0.5 / r), 0.0) * r; vec4 t = textureLod(pic, p / from.xy, 0.0); return panel(opt.x != 0 ? t.bgr : t.rgb); }\n"
+    "float luma(vec3 c) { return dot(c, vec3(.299, .587, .114)); }\n"
+    "vec2 cell(vec2 uv) { return uv * vec2(256.0, 192.0); }\n";
+#define DOT "vec2(1.0 / 256.0, 1.0 / 192.0)"
+static const char *const fx_body[EF_COUNT] = {
+    [EF_LCD] =          /* the gaps between a panel's pixels, and the three colours side by side in each */
+    "vec3 effect(vec2 uv) { vec2 p = cell(uv), px = 256.0 / to.xy * vec2(1.0, 0.75), f = fract(p); vec3 c = at(uv); c *= c;\n"
+    "  vec2 e = smoothstep(vec2(0.0), vec2(0.10) + px * 0.5, f) * smoothstep(vec2(0.0), vec2(0.10) + px * 0.5, 1.0 - f); float gap = 0.55 + 0.45 * e.x * e.y;\n"
+    "  vec3 stripe = 0.86 + 0.24 * cos(6.2831853 * (f.x - vec3(0.18, 0.5, 0.82))); return sqrt(clamp(c * gap * stripe * 1.32, 0.0, 1.0)); }\n",
+    [EF_CRT] =
+    "vec3 effect(vec2 uv) { vec2 q = uv * 2.0 - 1.0; q *= 1.0 + 0.045 * q.yx * q.yx; vec2 v = q * 0.5 + 0.5; vec2 edge = smoothstep(vec2(0.0), vec2(0.006), v) * smoothstep(vec2(0.0), vec2(0.006), 1.0 - v);\n"
+    "  vec2 d = " DOT "; vec3 c = at(v) * 0.6 + (at(v + vec2(d.x * 0.45, 0.0)) + at(v - vec2(d.x * 0.45, 0.0))) * 0.2; c *= c;\n"
+    "  vec3 g = vec3(0.0); for (int i = -2; i <= 2; i++) { vec3 t = at(v + vec2(float(i) * 1.6, float(i & 1) * 1.6) * d); g += t * t; } c += g * 0.05;\n"
+    "  float y = fract(cell(v).y) - 0.5, wide = 0.22 + 0.16 * luma(c); c *= 1.55 * exp(-y * y / (2.0 * wide * wide));\n"
+    "  int m = int(gl_FragCoord.x) % 3; c *= vec3(m == 0 ? 1.15 : 0.85, m == 1 ? 1.15 : 0.85, m == 2 ? 1.15 : 0.85); q *= q; c *= 1.0 - 0.22 * dot(q, q) * 0.5; return sqrt(clamp(c, 0.0, 1.0)) * edge.x * edge.y; }\n",
+    [EF_GLOW] =
+    "vec3 effect(vec2 uv) { vec3 c = at(uv), g = vec3(0.0); float n = 0.0; for (int i = 0; i < 24; i++) { float k = float(i) + 0.5, r = sqrt(k / 24.0) * 7.0, a = k * 2.3999632; vec3 t = at(uv + vec2(cos(a), sin(a)) * r * " DOT "); float w = 1.0 - r / 9.0; g += t * smoothstep(0.45, 1.0, luma(t)) * w; n += w; }\n"
+    "  g /= n; return 1.0 - (1.0 - c) * (1.0 - g * 0.75); }\n",
+    [EF_VIVID] =
+    "vec3 effect(vec2 uv) { vec3 c = at(uv); c = mix(vec3(luma(c)), c, 1.35); c = clamp(c, 0.0, 1.0); return mix(c, c * c * (3.0 - 2.0 * c), 0.45); }\n",
+    [EF_SHARPEN] =
+    "vec3 effect(vec2 uv) { vec2 d = 1.0 / to.xy * max(1.0, to.x / from.x); vec3 c = at(uv), n = at(uv - vec2(0.0, d.y)), s = at(uv + vec2(0.0, d.y)), w = at(uv - vec2(d.x, 0.0)), e = at(uv + vec2(d.x, 0.0));\n"
+    "  vec3 lo = min(c, min(min(n, s), min(w, e))), hi = max(c, max(max(n, s), max(w, e))); vec3 k = sqrt(clamp(min(lo, 1.0 - hi) / max(hi, 1e-3), 0.0, 1.0)) * -0.19; return clamp((c + (n + s + w + e) * k) / (1.0 + 4.0 * k), 0.0, 1.0); }\n",
+    [EF_OLD] =          /* four shades of a green-grey panel */
+    "vec3 effect(vec2 uv) { vec2 p = cell(uv), f = fract(p); vec2 u = (floor(p) + 0.5) * " DOT "; float l = pow(luma(at(u)), 0.85) * 3.0, t = fract(dot(mod(floor(p), 2.0), vec2(0.5, 0.75))) - 0.375; float s = clamp(floor(l + 0.5 + t * 0.6), 0.0, 3.0) / 3.0;\n"
+    "  vec3 c = mix(vec3(0.16, 0.21, 0.15), vec3(0.73, 0.77, 0.58), s); vec2 e = smoothstep(vec2(0.0), vec2(0.18), f) * smoothstep(vec2(0.0), vec2(0.18), 1.0 - f); return mix(vec3(0.75, 0.78, 0.60), c, 0.80 + 0.20 * e.x * e.y); }\n",
+};
+#define OURS "#define luma own_luma\n#define cell own_cell\n#define panel own_panel\n"      /* names a player's shader may well use too */
+#define OURS_END "\n#undef luma\n#undef cell\n#undef panel\n"
+/* the player's: either effect(uv) as above, or a mainImage as shader sites have it, whose y goes up */
+static const char fx_own_site[] = "uniform vec4 clock;\n#define iTime clock.x\n#define iTimeDelta (1.0 / 60.0)\n#define iFrame int(clock.x * 60.0)\n#define iMouse vec4(0.0)\n#define iResolution vec3(to.xy, 1.0)\n#define iChannel0 0\n#define iChannelResolution vec3[1](vec3(from.xy, 1.0))\n"
+    "vec4 seen(int c, vec2 uv) { return vec4(at(vec2(uv.x, 1.0 - uv.y)), 1.0); }\nvec4 seen(int c, vec2 uv, float b) { return seen(c, uv); }\n#define texture seen\n#define texture2D seen\n#define at own_at\n" OURS "#line 1\n";
+static const char fx_own_plain[] = "uniform vec4 clock;\n#define time clock.x\n" OURS "#line 1\n";
+static const char fx_end[] = "\nvoid main() { vec2 uv = gl_FragCoord.xy / to.xy; O = vec4(mix(at(uv), effect(uv), to.z), 1.0); }\n";
+static const char fx_end_site[] = OURS_END "#undef at\n#undef texture\n#undef texture2D\nvoid main() { vec2 uv = gl_FragCoord.xy / to.xy; vec4 c = vec4(0.0, 0.0, 0.0, 1.0); mainImage(c, vec2(gl_FragCoord.x, to.y - gl_FragCoord.y)); O = vec4(mix(at(uv), clamp(c.rgb, 0.0, 1.0), to.z), 1.0); }\n";
+
 static GLuint shader(GLenum kind, const char *src, char *why, u32 len) {
     int ok = 0;
     GLuint s = glCreateShader(kind);
     glShaderSource(s, 1, &src, 0); glCompileShader(s); glGetShaderiv(s, 0x8B81, &ok);
-    if (!ok) { char log[400] = ""; glGetShaderInfoLog(s, sizeof log, 0, log); snprintf(why, len, "shader: %s", log); return 0; }
+    if (!ok) { char log[400] = ""; glGetShaderInfoLog(s, sizeof log, 0, log); snprintf(why, len, "%s", log); glDeleteShader(s); return 0; }
     return s;
 }
 static GLuint program(const char *vs, const char *fs, char *why, u32 len) {
@@ -207,6 +280,7 @@ static GLuint program(const char *vs, const char *fs, char *why, u32 len) {
     if (!f) return 0;
     GLuint p = glCreateProgram(); int ok = 0;
     glAttachShader(p, v); glAttachShader(p, f); glLinkProgram(p); glGetProgramiv(p, 0x8B82, &ok);
+    glDeleteShader(v); glDeleteShader(f);
     if (!ok) { char log[400] = ""; glGetProgramInfoLog(p, sizeof log, 0, log); snprintf(why, len, "program: %s", log); return 0; }
     return p;
 }
@@ -275,7 +349,7 @@ Gl *gl_create(char *why, u32 len) {
 
     if (!(g->layer = program(vs_layer, fs_layer, why, len)) || !(g->finish = program(vs_all, fs_finish, why, len)) || !(g->compose = program(vs_all, fs_compose, why, len))) { free(g); return 0; }
     glUseProgram(g->layer); sampler(g->layer, "tx", T_TEX); sampler(g->layer, "pl", T_PAL);
-    g->at_layer[0] = glGetUniformLocation(g->layer, "size"); g->at_layer[1] = glGetUniformLocation(g->layer, "regs");
+    g->at_layer[0] = glGetUniformLocation(g->layer, "size"); g->at_layer[1] = glGetUniformLocation(g->layer, "regs"); g->at_layer[2] = glGetUniformLocation(g->layer, "smoothing");
     glUseProgram(g->finish); sampler(g->finish, "cl", T_COLOR); sampler(g->finish, "nf", T_INFO);
     g->at_finish[0] = glGetUniformLocation(g->finish, "size"); g->at_finish[1] = glGetUniformLocation(g->finish, "regs");
     glUseProgram(g->compose); sampler(g->compose, "wo", T_WITHOUT); sampler(g->compose, "ot", T_OTHER); sampler(g->compose, "kn", T_KIND); sampler(g->compose, "ln", T_LINES); sampler(g->compose, "fb", T_FB); sampler(g->compose, "so", T_SOFT);
@@ -284,12 +358,13 @@ Gl *gl_create(char *why, u32 len) {
     storage(g, T_TEX, R8UI, 1024, 512); storage(g, T_PAL, R16UI, 512, 128);
     storage(g, T_WITHOUT, R16UI, 256, 192); storage(g, T_OTHER, R16UI, 256, 192); storage(g, T_KIND, RGBA8UI, 256, 192);
     storage(g, T_LINES, RGBA8UI, 2, 192); storage(g, T_FB, RGBA8UI, 256, 384); storage(g, T_SOFT, RGBA8UI, 1024, 1536);
-    glGenFramebuffers(1, &g->fbo); glGenFramebuffers(1, &g->fbo2); glGenFramebuffers(1, &g->fbocopy);
+    glGenFramebuffers(1, &g->fbo); glGenFramebuffers(1, &g->fbo2); glGenFramebuffers(1, &g->fbocopy); glGenFramebuffers(2, g->fbopic);
     glGenVertexArrays(1, &g->vao); glGenVertexArrays(1, &g->none); glGenBuffers(1, &g->vbo);
     glBindVertexArray(g->vao); glBindBuffer(0x8892, g->vbo);
     glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, 0x1406, 0, sizeof(GlVertex), (void *)0);
     for (GLuint i = 1; i < 5; i++) { glEnableVertexAttribArray(i); glVertexAttribPointer(i, 4, 0x1406, 0, sizeof(GlVertex), (void *)(size_t)(8 + 16 * (i - 1))); }
     glEnableVertexAttribArray(5); glVertexAttribIPointer(5, 4, 0x1405, sizeof(GlVertex), (void *)72);
+    glEnableVertexAttribArray(6); glVertexAttribIPointer(6, 2, 0x1405, sizeof(GlVertex), (void *)88);
     glGenQueries(8, g->q);
     g->first = 1;
     if (glGetError()) { snprintf(why, len, "%s: OpenGL error while setting up", g->name); free(g); return 0; }
@@ -346,7 +421,7 @@ int gl_layer(Gl *g, const GlState *s, const GlVertex *v, u32 n) {
     memcpy(regs, s->regs, 256);
     glViewport(0, 0, w, h);
     glUseProgram(g->layer);
-    glUniform4i(g->at_layer[0], w, h, (int)s->disp3d, s->n); glUniform4uiv(g->at_layer[1], 16, regs);
+    glUniform4i(g->at_layer[0], w, h, (int)s->disp3d, s->n); glUniform4uiv(g->at_layer[1], 16, regs); glUniform1i(g->at_layer[2], s->textures);
     glBindFramebuffer(0x8D40, g->fbo);
     glInvalidateFramebuffer(0x8D40, 2, both);
     glBindVertexArray(g->vao); glBindBuffer(0x8892, g->vbo);
@@ -408,39 +483,95 @@ static GLuint target(Gl *g, P b) {
     return f;
 }
 
-int gl_paint(Gl *g, int screen, int size, int filter, int colours, void *hardware, int *fence, u32 *px, int stride) {
+void gl_own_effect(Gl *g, const char *source) {
+    if (g->fx[EF_OWN].p) glDeleteProgram(g->fx[EF_OWN].p);
+    memset(&g->fx[EF_OWN], 0, sizeof g->fx[EF_OWN]);
+    free(g->own);
+    g->own = source ? strdup(source) : 0;
+    g->fault[0] = 0;
+}
+const char *gl_effect_error(Gl *g) { return g->fault; }
+static int effect(Gl *g, int k) {
+    if (k <= 0 || k >= EF_COUNT || g->fx[k].bad) return 0;
+    if (g->fx[k].p) return 1;
+    int own = k == EF_OWN, site = own && g->own && strstr(g->own, "mainImage");
+    const char *body = own ? g->own : fx_body[k];
+    if (!body) { snprintf(g->fault, sizeof g->fault, "no shader file was chosen"); g->fx[k].bad = 1; return 0; }
+    char *src = malloc(strlen(body) + sizeof fs_effect + sizeof fx_own_site + sizeof fx_end_site + sizeof fx_end + 8);
+    if (!src) return 0;
+    strcpy(src, fs_effect);
+    if (own) strcat(src, site ? fx_own_site : fx_own_plain);
+    strcat(src, body); strcat(src, site ? fx_end_site : fx_end);
+    g->fx[k].p = program(vs_all, src, g->fault, sizeof g->fault);
+    free(src);
+    if (!g->fx[k].p) { g->fx[k].bad = 1; fprintf(stderr, "effect %d: %s\n", k, g->fault); return 0; }
+    glUseProgram(g->fx[k].p);
+    static const char *const names[3] = {"to", "from", "opt"};
+    for (int i = 0; i < 3; i++) g->fx[k].at[i] = glGetUniformLocation(g->fx[k].p, names[i]);
+    return 1;
+}
+
+static void compose(Gl *g, GLuint to, int screen, int size, int filter, int colours) {
     static const GLenum one = 0x8CE0;
-    int w = 256 * size, h = 192 * size;
-    if (fence) *fence = -1;
-    if (hardware && !g->straight) return 0;
-    g->paints++;
-    GLuint to = hardware ? target(g, hardware) : g->fbocopy;
-    if (!to) { g->straight = 0; return 0; }
-    if (!hardware && g->copy != size) {
-        storage(g, T_COPY, 0x8058, w, h);
-        glBindFramebuffer(0x8D40, g->fbocopy); glFramebufferTexture2D(0x8D40, 0x8CE0, 0x0DE1, g->t[T_COPY], 0);
-        g->copy = size;
-    }
-    if (!g->f.without) return 0;
-    clock_in(g);
     glBindFramebuffer(0x8D40, to);
     glInvalidateFramebuffer(0x8D40, 1, &one);
-    glViewport(0, 0, w, h);
+    glViewport(0, 0, 256 * size, 192 * size);
     glBindVertexArray(g->none);
     glUseProgram(g->compose);
     glUniform1i(g->at_compose[2], g->finished ? T_COLOR2 : T_COLOR);
     glUniform4i(g->at_compose[0], size, g->f.m, g->fn, screen); glUniform4i(g->at_compose[1], filter, colours, g->f.soft[screen] != 0, 0);
     glDrawArrays(4, 0, 3);
+}
+
+int gl_effect(Gl *g, int k) { if (!effect(g, k)) return 0; g->fault[0] = 0; return 1; }
+
+int gl_paint(Gl *g, const HiresPaint *p) {
+    static const GLenum one = 0x8CE0;
+    int fx = p->effect && effect(g, p->effect) ? p->effect : 0, i = p->screen & 1;
+    if (!fx && p->px) return 0;                                     /* nothing to do here that the caller can't */
+    int w = fx ? p->w : 256 * p->size, h = fx ? p->h : 192 * p->size;
+    if (p->fence) *p->fence = -1;
+    if ((p->hardware && !g->straight) || (!p->px && !g->f.without) || w < 1 || h < 1 || w > 4096 || h > 4096) return 0;
+    g->paints++;
+    GLuint to = p->hardware ? target(g, p->hardware) : g->fbocopy;
+    if (!to) { g->straight = 0; return 0; }
+    if (!p->hardware && (g->cw != w || g->ch != h)) {
+        storage(g, T_COPY, 0x8058, w, h);
+        glBindFramebuffer(0x8D40, g->fbocopy); glFramebufferTexture2D(0x8D40, 0x8CE0, 0x0DE1, g->t[T_COPY], 0);
+        g->cw = w; g->ch = h;
+    }
+    clock_in(g);
+    if (fx) {
+        int scale = p->px ? p->scale : g->f.m;
+        if (g->pic[i] != scale) {
+            storage(g, T_PIC0 + i, 0x8058, 256 * scale, 192 * scale);
+            glTexParameteri(0x0DE1, 0x2801, 0x2601); glTexParameteri(0x0DE1, 0x2800, 0x2601);
+            glBindFramebuffer(0x8D40, g->fbopic[i]); glFramebufferTexture2D(0x8D40, 0x8CE0, 0x0DE1, g->t[T_PIC0 + i], 0);
+            g->pic[i] = scale;
+        }
+        if (p->px) upload(T_PIC0 + i, 0, 256 * scale, 192 * scale, 0x1908, 0x1401, p->px);
+        else compose(g, g->fbopic[i], i, scale, 0, p->colours);
+        glBindFramebuffer(0x8D40, to);
+        glInvalidateFramebuffer(0x8D40, 1, &one);
+        glViewport(0, 0, w, h);
+        glBindVertexArray(g->none);
+        glUseProgram(g->fx[fx].p);
+        sampler(g->fx[fx].p, "pic", T_PIC0 + i);
+        glUniform4f(g->fx[fx].at[0], (float)w, (float)h, p->strength, 0); glUniform4f(g->fx[fx].at[1], 256.0f * (float)scale, 192.0f * (float)scale, (float)scale, 0);
+        glUniform4i(g->fx[fx].at[2], p->px != 0, p->px && p->colours, 0, 0);
+        if (fx == EF_OWN) glUniform4f(glGetUniformLocation(g->fx[fx].p, "clock"), p->time, 0, 0, 0);
+        glDrawArrays(4, 0, 3);
+    } else compose(g, to, i, p->size, p->filter, p->colours);
     clock_out(g);
-    if (hardware) {
+    if (p->hardware) {
         P s = eglCreateSyncKHR(g->dpy, 0x3144, 0);
         glFlush();
-        *fence = s ? eglDupNativeFenceFDANDROID(g->dpy, s) : -1;
+        *p->fence = s ? eglDupNativeFenceFDANDROID(g->dpy, s) : -1;
         if (s) eglDestroySyncKHR(g->dpy, s);
-        if (*fence < 0) glFinish();
+        if (*p->fence < 0) glFinish();
     } else {
-        glPixelStorei(0x0D02, stride);
-        glReadPixels(0, 0, w, h, 0x1908, 0x1401, px);
+        glPixelStorei(0x0D02, p->stride);
+        glReadPixels(0, 0, w, h, 0x1908, 0x1401, p->out);
     }
     g->ms = g->ms ? g->ms + (g->sum - g->ms) * 0.1 : g->sum;               /* what came in since the last picture */
     g->sum = 0;

@@ -13,7 +13,8 @@ final class Native {
     static native void owner(String name, String message, int colour, int language, int month, int day);
     static native String start(String rom, String pack, String save, String saveType, String learned, String log, String about);
     static native void setSurface(int screen, Surface surface, int hz);
-    static native void picture(int scale, int smooth, boolean soften, int filter, boolean colours, boolean adapt, boolean gpu);
+    static native void picture(int scale, int smooth, boolean soften, int filter, boolean colours, boolean adapt, boolean gpu, int textures);
+    static native void effect(int which, int strength, int where, String own);
     static native void play(int fastSpeed, boolean fastMute, int volume, int delay, int rewind, int clockShift);
     static native void direct(boolean on);
     static native void keys(int mask);

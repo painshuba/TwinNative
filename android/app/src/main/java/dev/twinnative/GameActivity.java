@@ -190,7 +190,8 @@ public final class GameActivity extends Activity implements DisplayManager.Displ
 
     private void applyPicture() {
         String f = set.get("filter");
-        Native.picture(set.number("scale"), set.number("smooth"), set.on("soften"), f.equals("smooth") ? 1 : f.equals("grid") ? 2 : f.equals("lines") ? 3 : 0, set.on("colours"), set.on("adapt"), set.get("renderer").equals("gpu"));
+        Native.picture(set.number("scale"), set.number("smooth"), set.on("soften"), f.equals("smooth") ? 1 : f.equals("grid") ? 2 : f.equals("lines") ? 3 : 0, set.on("colours"), set.on("adapt"), set.get("renderer").equals("gpu"), set.number("textures"));
+        Native.effect(set.number("effect"), set.number("strength"), set.number("effectOn"), set.number("effect") == Settings.OWN_EFFECT ? Settings.ownEffect(this) : null);
     }
     private void applyPlay() { Native.play(set.number("fast"), set.on("fastMute"), set.on("sound") ? set.number("volume") : 0, set.number("delay"), set.number("rewind"), set.number("clock")); }
 

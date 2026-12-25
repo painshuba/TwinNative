@@ -21,6 +21,7 @@ typedef struct {
     int smooth;         /* draw moments between the game's 3D frames; the picture is then later by one 3D frame */
     int soften;         /* round off the 2D layers' stairs (Scale2x, twice) */
     int gpu;            /* have the graphics chip draw, where it can */
+    int textures;       /* 1, 2: smoothed (TX_* in hires_gl.h), by the graphics chip only */
 } HiresOptions;
 
 /* Both NULL when there is no memory. The machine's thread: */
@@ -34,9 +35,21 @@ int hires_draw(Hires *h, s64 now_ns, const HiresOptions *o, HiresImage out[2]);
 /* The same thread, after hires_draw: the 3D layer of the frame the machine is making now is known already, so it is drawn
  * while there is time, and that frame's hires_draw finds it done. 1 when it drew something. Nothing to do with smooth. */
 int hires_ahead(Hires *h, const HiresOptions *o);
-/* A picture with gpu set, enlarged to `size` pixels a DS pixel (a multiple of its scale), with host.c's filter and colours.
- * Into `hardware`, an AHardwareBuffer, with a fence to wait for in *fence (-1: none); or into px. 0 when it failed. */
-int hires_paint(Hires *h, int screen, int size, int filter, int colours, void *hardware, int *fence, u32 *px, int stride);
+/* Finishing a picture on the graphics chip. */
+typedef struct {
+    int screen;
+    const u32 *px; int scale;           /* the picture when it is not one of the chip's own (gpu set): 0xAARRGGBB, 256 * scale by 192 * scale */
+    int size, filter, colours;          /* pixels a DS pixel (a multiple of the scale) and host.c's filter: without an effect */
+    int effect; float strength, time;   /* EF_* in hires_gl.h; 0 to 1; seconds, for a player's own */
+    int w, h;                           /* with an effect: the target's size, best the display's own */
+    void *hardware; int *fence;         /* an AHardwareBuffer, and a fence to wait for (-1: none); or, when NULL: */
+    u32 *out; int stride;
+} HiresPaint;
+int hires_paint(Hires *h, const HiresPaint *p);     /* 0 when it failed, or there is no chip for it */
+/* The source of the player's own effect; NULL for none. What is wrong with it goes to `why` when it is first used. */
+void hires_own_effect(Hires *h, const char *source);
+int hires_effect(Hires *h, int effect);             /* can it be used? Made ready on the first call */
+const char *hires_effect_error(Hires *h);           /* "" when all is well */
 void hires_rest(Hires *h);           /* nothing was painted for a while: keep no hardware buffers */
 int hires_straight(Hires *h);        /* `hardware` works */
 /* -1: the graphics chip was asked for and can't; 0: not used; 1: used. ms: its time for a picture, 0 when not known. The drawing thread only. */

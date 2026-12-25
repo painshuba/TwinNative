@@ -181,6 +181,11 @@ static atomic_int opt_direct = 1;
 
 /* the picture options, and the machinery behind them once it was first wanted */
 static atomic_int opt_gpu = 1, gpu_on, gpu_us;       /* the graphics chip is wanted; it draws (1) or cannot (-1); its time for a picture */
+static atomic_int opt_textures, opt_effect, opt_strength = 100, opt_where;      /* where: 0 both screens, 1 the top one, 2 the bottom one */
+static char *own_effect; static atomic_int own_new; /* the player's own (frame_mu), and that it changed */
+static char effect_fault[200];                       /* frame_mu */
+static int chip_painted;                            /* the drawing thread's: the graphics chip made a picture */
+static s64 now_ns(void);
 static atomic_int opt_adapt = 1, now_scale = 1;     /* a smaller picture when the wanted one takes too long; the size in use */
 static atomic_int opt_scale = 1, opt_smooth, opt_soften;
 static _Atomic(Hires *) hires;
@@ -218,27 +223,35 @@ static void paint(u32 *bits, int stride, const u32 *src, int scale, int size, in
     }
 }
 
+/* what to finish a picture with: an effect at the display's own size, or the plain enlargement */
+static HiresPaint how(int i, HiresImage img, int size, int fx, int w, int h) {
+    return (HiresPaint){.screen = i, .px = img.gpu ? 0 : img.px, .scale = img.scale, .size = size, .filter = atomic_load(&opt_filter), .colours = atomic_load(&opt_colours),
+                        .effect = fx, .strength = (float)atomic_load(&opt_strength) / 100.0f, .time = (float)(now_ns() / 1000000 % 3600000) * 0.001f, .w = w, .h = h};
+}
 /* the picture into plain memory, by whoever has it */
-static void fill(int i, HiresImage img, u32 *px, int stride, int size, int filter, int colours) {
-    if (img.gpu) hires_paint(atomic_load(&hires), i, size, filter, colours, 0, 0, px, stride);
-    else paint(px, stride, img.px, img.scale, size, filter, colours);
+static void fill(int i, HiresImage img, u32 *px, int stride, int size, int fx, int w, int h) {
+    if (img.gpu || fx) { HiresPaint p = how(i, img, size, fx, w, h); p.out = px; p.stride = stride; chip_painted = 1; hires_paint(atomic_load(&hires), &p); }
+    else paint(px, stride, img.px, img.scale, size, atomic_load(&opt_filter), atomic_load(&opt_colours));
 }
 /* 0 when no picture was free: the next one goes instead */
 static int blit(int i, HiresImage img, float rate, s64 born) {
     ANativeWindow *w = win[i].w;
-    int filter = atomic_load(&opt_filter), colours = atomic_load(&opt_colours), scale = img.scale;
-    int size = filter == SMOOTH ? scale : enlarged(scale);      /* smooth: the display does all of the enlarging */
+    Hires *hi = atomic_load(&hires);
+    int fx = atomic_load(&opt_effect), where = atomic_load(&opt_where), vw = ANativeWindow_getWidth(w), vh = ANativeWindow_getHeight(w);
+    if (fx && (!hi || (where && where != i + 1) || !hires_effect(hi, fx))) fx = 0;
+    int size = atomic_load(&opt_filter) == SMOOTH && !fx ? img.scale : enlarged(img.scale);     /* smooth: the display does all of the enlarging */
     int pw = SCREEN_W * size, ph = SCREEN_H * size;
     if (win[i].d) {
         u32 *px; int stride, fence = -1, k;
-        if (img.gpu && hires_straight(atomic_load(&hires))) {       /* the chip draws into the display's own picture */
+        if (fx && vw > 0 && vh > 0 && vw <= 4096 && vh <= 4096) { pw = vw; ph = vh; }
+        if ((img.gpu || fx) && hires_straight(hi)) {        /* the chip draws into the display's own picture */
             k = direct_begin(win[i].d, pw, ph, 1, 0, 0);
             if (k == -1) return 0;
             if (k >= 0) {
-                if (hires_paint(atomic_load(&hires), i, size, filter, colours, win[i].d->buf[k].b, &fence, 0, 0)) {
-                    direct_end(win[i].d, k, ANativeWindow_getWidth(w), ANativeWindow_getHeight(w), rate, born, fence);
-                    return 1;
-                }
+                HiresPaint p = how(i, img, size, fx, pw, ph);
+                p.hardware = win[i].d->buf[k].b; p.fence = &fence;
+                chip_painted = 1;
+                if (hires_paint(hi, &p)) { direct_end(win[i].d, k, vw, vh, rate, born, fence); return 1; }
                 if (fence >= 0) close(fence);
                 direct_cancel(win[i].d, k);
                 fprintf(stderr, "screen %d: the graphics chip's picture is copied\n", i);
@@ -247,19 +260,34 @@ static int blit(int i, HiresImage img, float rate, s64 born) {
         k = direct_begin(win[i].d, pw, ph, 0, &px, &stride);
         if (k == -1) return 0;
         if (k >= 0) {
-            fill(i, img, px, stride, size, filter, colours);
-            direct_end(win[i].d, k, ANativeWindow_getWidth(w), ANativeWindow_getHeight(w), rate, born, -1);
+            fill(i, img, px, stride, size, fx, pw, ph);
+            direct_end(win[i].d, k, vw, vh, rate, born, -1);
             return 1;
         }
         fprintf(stderr, "screen %d: no direct pictures here\n", i);
         direct_close(win[i].d); win[i].d = 0;
+        pw = SCREEN_W * size; ph = SCREEN_H * size;
     }
     if (win[i].size != size) { ANativeWindow_setBuffersGeometry(w, pw, ph, WINDOW_FORMAT_RGBX_8888); ANativeWindow_setFrameRate(w, rate, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT); win[i].size = size; }
     ANativeWindow_Buffer b;
     if (ANativeWindow_lock(w, &b, 0)) return 1;
-    if (b.width >= pw && b.height >= ph) fill(i, img, b.bits, b.stride, size, filter, colours);
+    if (b.width >= pw && b.height >= ph) fill(i, img, b.bits, b.stride, size, fx, pw, ph);
     ANativeWindow_unlockAndPost(w);
     return 1;
+}
+/* the drawing thread: takes over a new effect of the player's, and notes what is wrong with the one in use */
+static void effects(void) {
+    static int said = -1;
+    Hires *h = atomic_load(&hires);
+    int fx = atomic_load(&opt_effect), fresh = atomic_exchange(&own_new, 0);
+    if (!h || (!fresh && fx == said)) return;
+    if (fresh) {
+        pthread_mutex_lock(&frame_mu); char *src = own_effect ? strdup(own_effect) : 0; pthread_mutex_unlock(&frame_mu);
+        hires_own_effect(h, src); free(src);
+    }
+    said = fx;
+    int ok = !fx || hires_effect(h, fx);
+    pthread_mutex_lock(&frame_mu); snprintf(effect_fault, sizeof effect_fault, "%s", ok ? "" : hires_effect_error(h)); pthread_mutex_unlock(&frame_mu);
 }
 /* win_mu held */
 static void put(int i, HiresImage img, int smooth_hz, s64 now, s64 born) {
@@ -332,6 +360,7 @@ static void *present(void *arg) {
         if (came || !on) memcpy(mine, shown, sizeof mine);
         pthread_mutex_unlock(&frame_mu);
         int fresh = !idle || on != was, again = atomic_exchange(&repaint, 0);
+        effects();
         s64 t0 = now_ns();
         int plain = on && !atomic_load(&opt_soften);
         if (plain && came && (flat[0] || flat[1])) {
@@ -343,7 +372,7 @@ static void *present(void *arg) {
             int want = atomic_load(&opt_scale);
             if (want != asked || !atomic_load(&opt_adapt)) { size = asked = want; count = 0; wait = 120; cost = 0; }
             atomic_store(&now_scale, size);
-            HiresOptions o = {size, hz, atomic_load(&opt_soften), atomic_load(&opt_gpu)};
+            HiresOptions o = {size, hz, atomic_load(&opt_soften), atomic_load(&opt_gpu), atomic_load(&opt_textures)};
             fresh = hires_draw(atomic_load(&hires), now, &o, img) || !was;
             if (!img[0].px && !img[0].gpu) continue;
         } else for (int i = 0; i < 2; i++) img[i] = (HiresImage){mine[i], 1, 0};
@@ -361,10 +390,10 @@ static void *present(void *arg) {
         s64 t1 = now_ns();
         if (fresh) { pics++; busy += t1 - t0; }
         int drew = hz;
-        if (on && !atomic_load(&paused)) { HiresOptions o = {size, hz, 0, atomic_load(&opt_gpu)}; drew |= hires_ahead(atomic_load(&hires), &o); t1 = now_ns(); }     /* the next frame's 3D, while the machine makes the rest of it */
+        if (on && !atomic_load(&paused)) { HiresOptions o = {size, hz, 0, atomic_load(&opt_gpu), atomic_load(&opt_textures)}; drew |= hires_ahead(atomic_load(&hires), &o); t1 = now_ns(); }     /* the next frame's 3D, while the machine makes the rest of it */
         double chip_ms = 0; const char *chip_name;
         int chip = on ? hires_gpu(atomic_load(&hires), &chip_ms, &chip_name) : 0, by_chip = on && (img[0].gpu || img[1].gpu);
-        if (by_chip && fresh && (win[0].w || win[1].w)) unused = 0; else if (atomic_load(&hires) && ++unused == 20) hires_rest(atomic_load(&hires));
+        if (chip_painted) unused = chip_painted = 0; else if (atomic_load(&hires) && ++unused == 20) hires_rest(atomic_load(&hires));
         atomic_store(&gpu_on, chip < 0 ? -1 : by_chip); atomic_store(&gpu_us, (int)(chip_ms * 1000));
         if ((by_chip ? fresh && chip_ms > 0 : drew) && on && img[0].scale + img[1].scale > 2 && asked > 1) {
             double due = 1e9 / (hz ? hz : 60), t = by_chip ? chip_ms * 1e6 : (double)(t1 - t0);
@@ -697,14 +726,28 @@ FN(void, setSurface)(JNIEnv *e, jclass k, jint i, jobject surface, jint hz) {
     pthread_mutex_unlock(&win_mu);
     pthread_mutex_lock(&frame_mu); frame_no++; pthread_cond_signal(&frame_cv); pthread_mutex_unlock(&frame_mu);
 }
+static void have_hires(void) {
+    if (atomic_load(&hires)) return;
+    long n = sysconf(_SC_NPROCESSORS_CONF);
+    Hires *h = hires_create(n >= 8 ? 5 : n >= 6 ? 4 : n > 2 ? 2 : 1);
+    if (!h) fprintf(stderr, "picture: no memory for it\n");
+    atomic_store(&hires, h);
+}
+/* An effect over the finished pictures (EF_* in hires_gl.h), how much of it in percent, and on which screens; the source of the player's own, or null. */
+FN(void, effect)(JNIEnv *e, jclass k, jint which, jint strength, jint where, jstring own) {
+    const char *c = own ? (*e)->GetStringUTFChars(e, own, 0) : 0;
+    pthread_mutex_lock(&frame_mu);
+    if ((c != 0) != (own_effect != 0) || (c && strcmp(c, own_effect))) { free(own_effect); own_effect = c ? strdup(c) : 0; atomic_store(&own_new, 1); }
+    pthread_mutex_unlock(&frame_mu);
+    if (c) (*e)->ReleaseStringUTFChars(e, own, c);
+    if (which) have_hires();
+    atomic_store(&opt_effect, which); atomic_store(&opt_strength, strength); atomic_store(&opt_where, where); atomic_store(&repaint, 1);
+    pthread_mutex_lock(&frame_mu); frame_no++; pthread_cond_signal(&frame_cv); pthread_mutex_unlock(&frame_mu);
+}
 /* The picture: the 3D layer's size (1 to 8 times), pictures a second (0: the game's own), softened 2D. */
-FN(void, picture)(JNIEnv *e, jclass k, jint scale, jint smooth, jboolean soften, jint filter, jboolean colours, jboolean adapt, jboolean gpu) {
-    if ((scale > 1 || smooth || soften) && !atomic_load(&hires)) {
-        long n = sysconf(_SC_NPROCESSORS_CONF);
-        Hires *h = hires_create(n >= 8 ? 5 : n >= 6 ? 4 : n > 2 ? 2 : 1);
-        if (!h) fprintf(stderr, "picture: no memory for it\n");
-        atomic_store(&hires, h);
-    }
+FN(void, picture)(JNIEnv *e, jclass k, jint scale, jint smooth, jboolean soften, jint filter, jboolean colours, jboolean adapt, jboolean gpu, jint textures) {
+    if (scale > 1 || smooth || soften) have_hires();
+    atomic_store(&opt_textures, textures);
     atomic_store(&opt_scale, scale < 1 ? 1 : scale > HIRES_MAX ? HIRES_MAX : scale);
     atomic_store(&opt_smooth, smooth); atomic_store(&opt_soften, soften);
     atomic_store(&opt_filter, filter); atomic_store(&opt_colours, colours); atomic_store(&opt_adapt, adapt); atomic_store(&opt_gpu, gpu); atomic_store(&repaint, 1);
@@ -824,7 +867,7 @@ FN(void, stop)(JNIEnv *e, jclass k) {
 }
 /* frames per second, percent of the frame time used, instructions interpreted so far; or "!" when the game crashed */
 FN(jstring, stats)(JNIEnv *e, jclass k) {
-    char m[400];
+    char m[700];
     if (!g) return 0;
     if (g->arm9.stop || g->arm7.stop) snprintf(m, sizeof m, "!the game stopped at %08x (ARM%d)", g->arm9.stop ? g->arm9.r[15] : g->arm7.r[15], g->arm9.stop ? 9 : 7);
     else {
@@ -840,6 +883,10 @@ FN(jstring, stats)(JNIEnv *e, jclass k) {
         }
     }
     if (m[0] != '!') {
+        char fault[200];
+        pthread_mutex_lock(&frame_mu); memcpy(fault, effect_fault, sizeof fault); pthread_mutex_unlock(&frame_mu);
+        for (char *c = fault; *c; c++) if (*c == '\n') { *c = 0; break; }
+        if (fault[0]) { size_t n = strlen(m); snprintf(m + n, sizeof m - n, "\nshader: %s", fault); }
         char late[80] = "";
         delays(late, sizeof late);
         size_t n = strlen(m);

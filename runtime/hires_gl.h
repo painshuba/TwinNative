@@ -3,16 +3,20 @@
 #ifndef HIRES_GL_H
 #define HIRES_GL_H
 #include "dsr.h"
+#include "hires.h"
 
 typedef struct Gl Gl;
 /* The DS blends a polygon's values down its edges and then across each row, which for four corners is not what a chip does with two
  * triangles. So a vertex carries what the left and the right edge have on its row, and the shader goes across. l and r: z, iw,
  * r, g, b, s, t, x; the same twice where the corner's own values will do (triangles, and whatever is as flat as one). */
-typedef struct { float x, y, l[8], r[8]; u32 attr, tex, pltt, flags; } GlVertex;
+typedef struct { float x, y, l[8], r[8]; u32 attr, tex, pltt, flags;
+    u32 box[2];                         /* the texels it may take neighbours from, for smoothing: first | last << 16 along s, and along t */
+} GlVertex;
 enum { GF_WIRE = 1, GF_MASK = 2, GF_WBUF = 4, GF_EDGE = 8, GF_TEX = 16, GF_REAR = 32 };
 
 /* The state a 3D layer is drawn with: texture and palette memory in pages of 1 KB with a number that changes with them. */
-typedef struct { int n; u32 disp3d; const u8 *regs, *tex, *pal; const u32 *texver, *palver; } GlState;
+enum { TX_SHARP, TX_SMOOTH, TX_CRISP };        /* textures: as they are, blended between texels, or that but with outlines kept and rounded */
+typedef struct { int n, textures; u32 disp3d; const u8 *regs, *tex, *pal; const u32 *texver, *palver; } GlState;
 /* What the 2D engines found for a frame (hires.c's Shot). */
 typedef struct {
     const u16 *without, *other; const u8 *kind, *ea, *eb;
@@ -24,9 +28,11 @@ typedef struct {
 Gl *gl_create(char *why, u32 len);      /* NULL, and why, when this device cannot do it */
 int gl_layer(Gl *g, const GlState *s, const GlVertex *v, u32 n);        /* 0 when it failed: use the other renderer from then on */
 void gl_frame(Gl *g, const GlFrame *f);
-/* Finishes `screen` of the last gl_frame at `size` pixels a DS pixel, a multiple of its m. Either into `hardware` (an
- * AHardwareBuffer), leaving a fence to wait for in *fence (-1: done); or, when that is NULL, into px. 0 when it failed. */
-int gl_paint(Gl *g, int screen, int size, int filter, int colours, void *hardware, int *fence, u32 *px, int stride);
+enum { EF_NONE, EF_LCD, EF_CRT, EF_GLOW, EF_VIVID, EF_SHARPEN, EF_OLD, EF_OWN, EF_COUNT };
+int gl_paint(Gl *g, const HiresPaint *p);       /* hires_paint; the chip's own picture is `screen` of the last gl_frame */
+void gl_own_effect(Gl *g, const char *source);
+int gl_effect(Gl *g, int effect);
+const char *gl_effect_error(Gl *g);
 int gl_straight(Gl *g);                 /* hardware buffers work */
 double gl_ms(Gl *g);                    /* the chip's time for a picture, layer included, of late; 0: not known */
 const char *gl_name(Gl *g);

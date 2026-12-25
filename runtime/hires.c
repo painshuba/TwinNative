@@ -66,7 +66,7 @@ typedef struct {
     const u32 *tex; int shift; s32 ms, mt; int cs, ct;      /* mask, or clamp to it */
     int n, y0, y1;
     RV v[10];
-    u32 rtex, rpltt;                        /* as sent, for the graphics chip */
+    u32 rtex, rpltt, box[2];                        /* as sent, for the graphics chip */
 } RP;
 
 typedef struct { pthread_mutex_t mu; pthread_cond_t wake, done; void (*fn)(void *, int); void *arg; int jobs, next, pending, threads; } Pool;
@@ -96,7 +96,7 @@ struct Hires {
     /* what color, pattr and depth hold: nothing (geo 0), or this list drawn with this state at this size */
     Gl *gl; int gpu;                /* 0: not tried, 1: works, -1: does not */
     GlVertex *gv; u32 cgv;
-    struct { u32 geo; int n, gpu; u16 disp3d; u8 regs[0x100]; u32 texver[TEXPG], palver[PALPG]; } have;
+    struct { u32 geo; int n, gpu, textures; u16 disp3d; u8 regs[0x100]; u32 texver[TEXPG], palver[PALPG]; } have;
     u32 last_frame, last_geo; float last_t; HiresOptions last_o; HiresImage last_img[2]; int fresh;
     atomic_int fps3d, pct;
 };
@@ -413,6 +413,22 @@ static int late(u32 attr, u32 tex, u32 disp) {      /* gpu3d_render.c's late_pas
 }
 static int cmp_u64(const void *a, const void *b) { u64 x = *(const u64 *)a, y = *(const u64 *)b; return (x > y) - (x < y); }
 
+/* Many small pictures often share a texture, and smoothing must not mix in the one beside. An upright rectangle of a texture is
+ * taken for such a picture and keeps to its own texels, except where it ends with the texture and that repeats: a tile. */
+static void box(const HPoly *p, u32 *o) {
+    o[0] = o[1] = 0x7FFF8000u;
+    s32 lo[2] = {1 << 30, 1 << 30}, hi[2] = {-(1 << 30), -(1 << 30)};
+    for (int k = 0; k < p->n; k++) for (int a = 0; a < 2; a++) { s32 c = a ? p->v[k].t : p->v[k].s; if (c < lo[a]) lo[a] = c; if (c > hi[a]) hi[a] = c; }
+    for (int k = 0; k < p->n; k++) if ((p->v[k].s != lo[0] && p->v[k].s != hi[0]) || (p->v[k].t != lo[1] && p->v[k].t != hi[1])) return;
+    for (int a = 0; a < 2; a++) {
+        s32 size = 128 << (p->tex >> (a ? 23 : 20) & 7), first = lo[a] >> 4, last = ((hi[a] + 15) >> 4) - 1; int repeats = p->tex >> (16 + a) & 1;
+        if (repeats && !(lo[a] & (size - 1))) first = -32768;
+        if (repeats && !(hi[a] & (size - 1))) last = 32767;
+        if (last < first) last = first;
+        o[a] = ((u32)first & 0xFFFF) | (u32)last << 16;
+    }
+}
+
 static void prepare(Hires *h, const Shot *s, const Geo *a, const Geo *b, float t, int n, int gpu) {
     h->nrp = 0;
     u32 no = 0;
@@ -440,7 +456,7 @@ static void prepare(Hires *h, const Shot *s, const Geo *a, const Geo *b, float t
         r.attr = attr; r.alpha = attr >> 16 & 31; r.id = attr >> 24 & 63; r.mode = attr >> 4 & 3; r.wire = !r.alpha;
         r.mask = r.mode == 3 && !r.id; r.wbuf = wbuf;
         r.edge = (s->disp3d >> 5 & 1) && (r.alpha == 31 || r.wire);
-        if ((s->disp3d & 1) && (p->tex >> 26 & 7) && gpu) { static const u32 some; r.tex = &some; r.rtex = p->tex; r.rpltt = p->pltt; }
+        if ((s->disp3d & 1) && (p->tex >> 26 & 7) && gpu) { static const u32 some; r.tex = &some; r.rtex = p->tex; r.rpltt = p->pltt; box(p, r.box); }
         else if ((s->disp3d & 1) && (p->tex >> 26 & 7)) {
             const Tex *x = texture(h, s, p->tex, p->pltt);
             if (!x) continue;
@@ -496,7 +512,7 @@ enum { A_TRANS = 1 << 12, A_FOG = 1 << 13, A_EDGE = 1 << 14, A_STENCIL = 1 << 15
 typedef struct {
     Hires *h; const Shot *s; int n, w, hh; u32 toon[32]; int bands;
     int m, soften;              /* the picture's scale, a multiple of n */
-    int gpu;
+    int gpu, textures;
 } Job;
 
 static inline u32 sample(const RP *P, float s, float t) {
@@ -830,12 +846,12 @@ static int chip(Hires *h, const Job *J, const Shot *S) {
         const RP *P = &h->rp[h->order[i] & 0xFFFFFF];
         if (!room(h, n + 60)) return 0;
         GlVertex b = {.attr = P->attr, .tex = P->rtex, .pltt = P->rpltt,
-                      .flags = (P->wire ? GF_WIRE : 0) | (P->mask ? GF_MASK : 0) | (P->wbuf ? GF_WBUF : 0) | (P->edge ? GF_EDGE : 0) | (P->tex ? GF_TEX : 0)};
+                      .box = {P->box[0], P->box[1]}, .flags = (P->wire ? GF_WIRE : 0) | (P->mask ? GF_MASK : 0) | (P->wbuf ? GF_WBUF : 0) | (P->edge ? GF_EDGE : 0) | (P->tex ? GF_TEX : 0)};
         if (P->n > 3 && !flat(P)) { n += rows(P, b, h->gv + n); continue; }
         for (int k = 1; k + 1 < P->n; k++)
             for (int j = 0; j < 3; j++) { const RV *c = &P->v[j ? k + j - 1 : 0]; b.x = c->x; b.y = c->y; values(c, b.l); memcpy(b.r, b.l, sizeof b.r); b.r[7] = b.l[7] = 0; h->gv[n++] = b; }
     }
-    GlState s = {J->n, S->disp3d, S->regs, S->tex, S->pal, S->texver, S->palver};
+    GlState s = {J->n, J->textures, S->disp3d, S->regs, S->tex, S->pal, S->texver, S->palver};
     return gl_layer(h->gl, &s, h->gv, n);
 }
 static int chip_there(Hires *h) {
@@ -851,7 +867,7 @@ static int chip_there(Hires *h) {
 /* The 3D layer, unless it is there from the last time: a game that makes 20 or 30 of them a second shows each for a few frames. */
 static int layer(Hires *h, Job *J, const Shot *S, const Geo *a, const Geo *b, float t) {
     int n = J->n;
-    if (!b && h->have.geo == a->seq && h->have.n == n && h->have.gpu == J->gpu && h->have.disp3d == S->disp3d && !memcmp(h->have.regs, S->regs, sizeof h->have.regs) &&
+    if (!b && h->have.geo == a->seq && h->have.n == n && h->have.gpu == J->gpu && h->have.textures == J->textures && h->have.disp3d == S->disp3d && !memcmp(h->have.regs, S->regs, sizeof h->have.regs) &&
         !memcmp(h->have.texver, S->texver, sizeof h->have.texver) && !memcmp(h->have.palver, S->palver, sizeof h->have.palver)) return 0;
     for (int i = 0; i < 32; i++) J->toon[i] = rgb6(rd16r(S->regs + 0x80 + 2 * i));
     if (b) match(h, a, b);
@@ -866,14 +882,14 @@ static int layer(Hires *h, Job *J, const Shot *S, const Geo *a, const Geo *b, fl
         if (S->disp3d & 0xA0) pool_run(&h->pool, BANDS, band_finish, J);
     }
     trim(h);
-    h->have.geo = b ? 0 : a->seq; h->have.n = n; h->have.gpu = J->gpu; h->have.disp3d = S->disp3d;
+    h->have.geo = b ? 0 : a->seq; h->have.n = n; h->have.gpu = J->gpu; h->have.textures = J->textures; h->have.disp3d = S->disp3d;
     memcpy(h->have.regs, S->regs, sizeof h->have.regs); memcpy(h->have.texver, S->texver, sizeof h->have.texver); memcpy(h->have.palver, S->palver, sizeof h->have.palver);
     return 1;
 }
 
 static void picture(Hires *h, const Shot *S, const Geo *a, const Geo *b, float t, const HiresOptions *o, HiresImage out[2]) {
     int n = o->scale < 1 ? 1 : o->scale > HIRES_MAX ? HIRES_MAX : o->scale;
-    Job J = {.h = h, .s = S, .n = n, .w = W * n, .hh = H * n, .soften = o->soften};
+    Job J = {.h = h, .s = S, .n = n, .w = W * n, .hh = H * n, .soften = o->soften, .textures = o->textures};
     J.m = !o->soften || n >= 4 ? n : n == 3 ? 6 : 4;
     h->tick++;
     int three = S->has3d && a, sent = 0;
@@ -970,7 +986,7 @@ int hires_ahead(Hires *h, const HiresOptions *o) {
     h->rd_frame = h->ahead; h->rd_geo = a->seq;
     pthread_mutex_unlock(&h->mu);
     int n = o->scale < 1 ? 1 : o->scale > HIRES_MAX ? HIRES_MAX : o->scale;
-    Job J = {.h = h, .s = S, .n = n, .w = W * n, .hh = H * n, .gpu = o->gpu && chip_there(h)};
+    Job J = {.h = h, .s = S, .n = n, .w = W * n, .hh = H * n, .gpu = o->gpu && chip_there(h), .textures = o->textures};
     h->tick++;
     int drew = layer(h, &J, S, a, 0, 0);
     pthread_mutex_lock(&h->mu);
@@ -978,9 +994,10 @@ int hires_ahead(Hires *h, const HiresOptions *o) {
     pthread_mutex_unlock(&h->mu);
     return drew;
 }
-int hires_paint(Hires *h, int screen, int size, int filter, int colours, void *hardware, int *fence, u32 *px, int stride) {
-    return h->gl && gl_paint(h->gl, screen, size, filter, colours, hardware, fence, px, stride);
-}
+int hires_paint(Hires *h, const HiresPaint *p) { return chip_there(h) && gl_paint(h->gl, p); }
+void hires_own_effect(Hires *h, const char *source) { if (chip_there(h)) gl_own_effect(h->gl, source); }
+int hires_effect(Hires *h, int k) { return chip_there(h) && gl_effect(h->gl, k); }
+const char *hires_effect_error(Hires *h) { return h->gpu < 0 ? "the graphics chip can't be used here" : h->gl ? gl_effect_error(h->gl) : ""; }
 void hires_rest(Hires *h) { if (h->gl) gl_rest(h->gl); }
 int hires_straight(Hires *h) { return h->gl && gl_straight(h->gl); }
 int hires_gpu(Hires *h, double *ms, const char **name) {
