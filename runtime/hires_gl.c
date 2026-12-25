@@ -42,8 +42,9 @@ GLFUNCS EGLFUNCS EXTFUNCS
 #undef X
 static void (*buffer_keep)(P), (*buffer_drop)(P);
 
-enum { T_TEX, T_PAL, T_COLOR, T_INFO, T_COLOR2, T_WITHOUT, T_OTHER, T_KIND, T_LINES, T_FB, T_SOFT, T_COPY, T_PIC0, T_PIC1, NT };
+enum { T_TEX, T_PAL, T_COLOR, T_INFO, T_COLOR2, T_WITHOUT, T_OTHER, T_KIND, T_LINES, T_FB, T_SOFT, T_COPY, T_PIC0, T_PIC1, T_GLOW, T_GLOW2, NT };
 #define NTARGET 16
+#define NQ 64      /* time measurements under way: with too few, those of a chip that falls behind would be missed */
 struct Gl {
     P dpy, ctx, sur;
     char name[100];
@@ -60,8 +61,9 @@ struct Gl {
     struct { GLuint p; int at[3], bad; } fx[EF_COUNT];
     char *own, fault[300];              /* the player's effect, and what is wrong with one */
     int pic[2]; GLuint fbopic[2];       /* scale of the pictures effects are made from */
+    GLuint bright, blur, fboglow[2];    /* the glow, made small: 256 by 192 */
     int cw, ch;                         /* the copy target's size */
-    GLuint q[8]; u32 qn, qread; double ms, sum; int open;
+    GLuint q[NQ]; u32 qn, qread; double ms, sum; int open, painted;
 };
 
 /* ---- shaders ---------------------------------------------------------------------------------------- */
@@ -247,9 +249,8 @@ static const char *const fx_body[EF_COUNT] = {
     "  vec3 g = vec3(0.0); for (int i = -2; i <= 2; i++) { vec3 t = at(v + vec2(float(i) * 1.6, float(i & 1) * 1.6) * d); g += t * t; } c += g * 0.05;\n"
     "  float y = fract(cell(v).y) - 0.5, wide = 0.22 + 0.16 * luma(c); c *= 1.55 * exp(-y * y / (2.0 * wide * wide));\n"
     "  int m = int(gl_FragCoord.x) % 3; c *= vec3(m == 0 ? 1.15 : 0.85, m == 1 ? 1.15 : 0.85, m == 2 ? 1.15 : 0.85); q *= q; c *= 1.0 - 0.22 * dot(q, q) * 0.5; return sqrt(clamp(c, 0.0, 1.0)) * edge.x * edge.y; }\n",
-    [EF_GLOW] =
-    "vec3 effect(vec2 uv) { vec3 c = at(uv), g = vec3(0.0); float n = 0.0; for (int i = 0; i < 24; i++) { float k = float(i) + 0.5, r = sqrt(k / 24.0) * 7.0, a = k * 2.3999632; vec3 t = at(uv + vec2(cos(a), sin(a)) * r * " DOT "); float w = 1.0 - r / 9.0; g += t * smoothstep(0.45, 1.0, luma(t)) * w; n += w; }\n"
-    "  g /= n; return 1.0 - (1.0 - c) * (1.0 - g * 0.75); }\n",
+    [EF_GLOW] =         /* the light around bright things comes ready from the two shaders below */
+    "uniform sampler2D glow; vec3 effect(vec2 uv) { return 1.0 - (1.0 - at(uv)) * (1.0 - textureLod(glow, uv, 0.0).rgb * 0.65); }\n",
     [EF_VIVID] =
     "vec3 effect(vec2 uv) { vec3 c = at(uv); c = mix(vec3(luma(c)), c, 1.35); c = clamp(c, 0.0, 1.0); return mix(c, c * c * (3.0 - 2.0 * c), 0.45); }\n",
     [EF_SHARPEN] =
@@ -261,6 +262,13 @@ static const char *const fx_body[EF_COUNT] = {
 };
 #define OURS "#define luma own_luma\n#define cell own_cell\n#define panel own_panel\n"      /* names a player's shader may well use too */
 #define OURS_END "\n#undef luma\n#undef cell\n#undef panel\n"
+/* the bright parts, shrunk to 256 by 192; then blurred along a row, then along a column. Blurring the large picture itself
+ * took two dozen reads for each pixel of the display, too much for an Adreno 740 at 120 pictures a second. */
+static const char fs_bright[] =
+    "void main() { vec3 g = vec3(0.0); for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) { vec4 t = textureLod(pic, (floor(gl_FragCoord.xy) + (vec2(x, y) + 0.5) * 0.25) / to.xy, 0.0); vec3 c = panel(opt.x != 0 ? t.bgr : t.rgb); g += c * smoothstep(0.5, 1.0, luma(c)); }\n"
+    "  O = vec4(g / 16.0, 1.0); }\n";
+static const char fs_blur[] =
+    "void main() { vec3 g = vec3(0.0); float n = 0.0; for (int i = -7; i <= 7; i++) { float w = exp(float(i * i) * -0.045); g += textureLod(pic, (gl_FragCoord.xy + to.zw * float(i)) / to.xy, 0.0).rgb * w; n += w; } O = vec4(g / n, 1.0); }\n";
 /* the player's: either effect(uv) as above, or a mainImage as shader sites have it, whose y goes up */
 static const char fx_own_site[] = "uniform vec4 clock;\n#define iTime clock.x\n#define iTimeDelta (1.0 / 60.0)\n#define iFrame int(clock.x * 60.0)\n#define iMouse vec4(0.0)\n#define iResolution vec3(to.xy, 1.0)\n#define iChannel0 0\n#define iChannelResolution vec3[1](vec3(from.xy, 1.0))\n"
     "vec4 seen(int c, vec2 uv) { return vec4(at(vec2(uv.x, 1.0 - uv.y)), 1.0); }\nvec4 seen(int c, vec2 uv, float b) { return seen(c, uv); }\n#define texture seen\n#define texture2D seen\n#define at own_at\n" OURS "#line 1\n";
@@ -358,14 +366,14 @@ Gl *gl_create(char *why, u32 len) {
     storage(g, T_TEX, R8UI, 1024, 512); storage(g, T_PAL, R16UI, 512, 128);
     storage(g, T_WITHOUT, R16UI, 256, 192); storage(g, T_OTHER, R16UI, 256, 192); storage(g, T_KIND, RGBA8UI, 256, 192);
     storage(g, T_LINES, RGBA8UI, 2, 192); storage(g, T_FB, RGBA8UI, 256, 384); storage(g, T_SOFT, RGBA8UI, 1024, 1536);
-    glGenFramebuffers(1, &g->fbo); glGenFramebuffers(1, &g->fbo2); glGenFramebuffers(1, &g->fbocopy); glGenFramebuffers(2, g->fbopic);
+    glGenFramebuffers(1, &g->fbo); glGenFramebuffers(1, &g->fbo2); glGenFramebuffers(1, &g->fbocopy); glGenFramebuffers(2, g->fbopic); glGenFramebuffers(2, g->fboglow);
     glGenVertexArrays(1, &g->vao); glGenVertexArrays(1, &g->none); glGenBuffers(1, &g->vbo);
     glBindVertexArray(g->vao); glBindBuffer(0x8892, g->vbo);
     glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, 0x1406, 0, sizeof(GlVertex), (void *)0);
     for (GLuint i = 1; i < 5; i++) { glEnableVertexAttribArray(i); glVertexAttribPointer(i, 4, 0x1406, 0, sizeof(GlVertex), (void *)(size_t)(8 + 16 * (i - 1))); }
     glEnableVertexAttribArray(5); glVertexAttribIPointer(5, 4, 0x1405, sizeof(GlVertex), (void *)72);
     glEnableVertexAttribArray(6); glVertexAttribIPointer(6, 2, 0x1405, sizeof(GlVertex), (void *)88);
-    glGenQueries(8, g->q);
+    glGenQueries(NQ, g->q);
     g->first = 1;
     if (glGetError()) { snprintf(why, len, "%s: OpenGL error while setting up", g->name); free(g); return 0; }
     why[0] = 0;
@@ -374,20 +382,24 @@ Gl *gl_create(char *why, u32 len) {
 const char *gl_name(Gl *g) { return g->name; }
 
 /* ---- the chip's time ---- */
-static void clock_in(Gl *g) { if (g->timer && g->qn - g->qread < 8 && !g->open) { glBeginQuery(0x88BF, g->q[g->qn % 8]); g->open = 1; } }
+static void clock_in(Gl *g) { if (g->timer && g->qn - g->qread < NQ && !g->open) { glBeginQuery(0x88BF, g->q[g->qn % NQ]); g->open = 1; } }
 static void clock_out(Gl *g) {
     if (g->open) { glEndQuery(0x88BF); g->open = 0; g->qn++; }
     while (g->qread != g->qn) {
         u32 there = 0, ns = 0;
-        glGetQueryObjectuiv(g->q[g->qread % 8], 0x8867, &there);
+        glGetQueryObjectuiv(g->q[g->qread % NQ], 0x8867, &there);
         if (!there) break;
-        glGetQueryObjectuiv(g->q[g->qread++ % 8], 0x8866, &ns);
+        glGetQueryObjectuiv(g->q[g->qread++ % NQ], 0x8866, &ns);
         double t = ns * 1e-6;
         g->sum += t;
     }
 }
 int gl_straight(Gl *g) { return g->straight; }
-double gl_ms(Gl *g) { return g->ms; }
+/* for a whole picture, both screens of it: asked once after each */
+double gl_ms(Gl *g) {
+    if (g->painted) { g->ms = g->ms ? g->ms + (g->sum - g->ms) * 0.1 : g->sum; g->sum = 0; g->painted = 0; }       /* what came in since the last one */
+    return g->ms;
+}
 
 /* ---- the 3D layer ------------------------------------------------------------------------------------ */
 static void pages(int t, u32 *have, const u32 *ver, u32 n, int all, const u8 *mem, int w, GLenum type) {
@@ -491,6 +503,15 @@ void gl_own_effect(Gl *g, const char *source) {
     g->fault[0] = 0;
 }
 const char *gl_effect_error(Gl *g) { return g->fault; }
+static GLuint glow_program(Gl *g, const char *body) {
+    char *src = malloc(sizeof fs_effect + strlen(body) + 1);
+    if (!src) return 0;
+    strcpy(src, fs_effect); strcat(src, body);
+    GLuint p = program(vs_all, src, g->fault, sizeof g->fault);
+    free(src);
+    if (!p) fprintf(stderr, "glow: %s\n", g->fault);
+    return p;
+}
 static int effect(Gl *g, int k) {
     if (k <= 0 || k >= EF_COUNT || g->fx[k].bad) return 0;
     if (g->fx[k].p) return 1;
@@ -502,6 +523,7 @@ static int effect(Gl *g, int k) {
     strcpy(src, fs_effect);
     if (own) strcat(src, site ? fx_own_site : fx_own_plain);
     strcat(src, body); strcat(src, site ? fx_end_site : fx_end);
+    if (k == EF_GLOW && ((!g->bright && !(g->bright = glow_program(g, fs_bright))) || (!g->blur && !(g->blur = glow_program(g, fs_blur))))) { free(src); g->fx[k].bad = 1; return 0; }
     g->fx[k].p = program(vs_all, src, g->fault, sizeof g->fault);
     free(src);
     if (!g->fx[k].p) { g->fx[k].bad = 1; fprintf(stderr, "effect %d: %s\n", k, g->fault); return 0; }
@@ -509,6 +531,29 @@ static int effect(Gl *g, int k) {
     static const char *const names[3] = {"to", "from", "opt"};
     for (int i = 0; i < 3; i++) g->fx[k].at[i] = glGetUniformLocation(g->fx[k].p, names[i]);
     return 1;
+}
+
+static void small_pass(GLuint p, GLuint to, int from, float dx, float dy, int swap, int colours) {
+    static const GLenum one = 0x8CE0;
+    glBindFramebuffer(0x8D40, to);
+    glInvalidateFramebuffer(0x8D40, 1, &one);
+    glUseProgram(p);
+    sampler(p, "pic", from);
+    glUniform4f(glGetUniformLocation(p, "to"), 256, 192, dx, dy); glUniform4i(glGetUniformLocation(p, "opt"), swap, colours, 0, 0);
+    glDrawArrays(4, 0, 3);
+}
+/* T_GLOW from picture i */
+static void glow(Gl *g, int i, int swap, int colours) {
+    if (!g->t[T_GLOW]) for (int k = 0; k < 2; k++) {
+        storage(g, T_GLOW + k, 0x8058, 256, 192);
+        glTexParameteri(0x0DE1, 0x2801, 0x2601); glTexParameteri(0x0DE1, 0x2800, 0x2601);
+        glBindFramebuffer(0x8D40, g->fboglow[k]); glFramebufferTexture2D(0x8D40, 0x8CE0, 0x0DE1, g->t[T_GLOW + k], 0);
+    }
+    glViewport(0, 0, 256, 192);
+    glBindVertexArray(g->none);
+    small_pass(g->bright, g->fboglow[0], T_PIC0 + i, 0, 0, swap, colours);
+    small_pass(g->blur, g->fboglow[1], T_GLOW, 1, 0, 0, 0);
+    small_pass(g->blur, g->fboglow[0], T_GLOW2, 0, 1, 0, 0);
 }
 
 static void compose(Gl *g, GLuint to, int screen, int size, int filter, int colours) {
@@ -551,6 +596,7 @@ int gl_paint(Gl *g, const HiresPaint *p) {
         }
         if (p->px) upload(T_PIC0 + i, 0, 256 * scale, 192 * scale, 0x1908, 0x1401, p->px);
         else compose(g, g->fbopic[i], i, scale, 0, p->colours);
+        if (fx == EF_GLOW) glow(g, i, p->px != 0, p->px && p->colours);
         glBindFramebuffer(0x8D40, to);
         glInvalidateFramebuffer(0x8D40, 1, &one);
         glViewport(0, 0, w, h);
@@ -559,6 +605,7 @@ int gl_paint(Gl *g, const HiresPaint *p) {
         sampler(g->fx[fx].p, "pic", T_PIC0 + i);
         glUniform4f(g->fx[fx].at[0], (float)w, (float)h, p->strength, 0); glUniform4f(g->fx[fx].at[1], 256.0f * (float)scale, 192.0f * (float)scale, (float)scale, 0);
         glUniform4i(g->fx[fx].at[2], p->px != 0, p->px && p->colours, 0, 0);
+        if (fx == EF_GLOW) sampler(g->fx[fx].p, "glow", T_GLOW);
         if (fx == EF_OWN) glUniform4f(glGetUniformLocation(g->fx[fx].p, "clock"), p->time, 0, 0, 0);
         glDrawArrays(4, 0, 3);
     } else compose(g, to, i, p->size, p->filter, p->colours);
@@ -573,7 +620,6 @@ int gl_paint(Gl *g, const HiresPaint *p) {
         glPixelStorei(0x0D02, p->stride);
         glReadPixels(0, 0, w, h, 0x1908, 0x1401, p->out);
     }
-    g->ms = g->ms ? g->ms + (g->sum - g->ms) * 0.1 : g->sum;               /* what came in since the last picture */
-    g->sum = 0;
+    g->painted = 1;
     return !glGetError();
 }
