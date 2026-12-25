@@ -25,6 +25,7 @@ final class SettingsView extends LinearLayout {
     private final Consumer<String> action;
     private final LinearLayout tabs, page;
     private final ScrollView scroll;
+    View here;                          // the chosen section's tab
     private String section;
     private boolean mine;               // changing the game's own values
     private final boolean both;
@@ -43,14 +44,14 @@ final class SettingsView extends LinearLayout {
         side.setPadding(look.dp(20), look.dp(16), look.dp(broad ? 8 : 20), look.dp(broad ? 16 : 4));
         side.addView(look.oneLine(look.text(title, 22, look.text, true)));
         FrameLayout.LayoutParams fill = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        ViewGroup box = broad ? new ScrollView(look.c) : new HorizontalScrollView(look.c);
+        ViewGroup box = Look.still(broad ? new ScrollView(look.c) : new HorizontalScrollView(look.c));
         box.setVerticalScrollBarEnabled(false); box.setHorizontalScrollBarEnabled(false);
         box.addView(tabs, fill);
         side.addView(box, look.below(12));
         addView(side, broad ? new LayoutParams(look.dp(180), ViewGroup.LayoutParams.MATCH_PARENT) : Look.wide());
         page = look.column();
         page.setPadding(look.dp(broad ? 8 : 20), look.dp(broad ? 16 : 8), look.dp(20), look.dp(24));
-        scroll = new ScrollView(look.c);
+        scroll = Look.still(new ScrollView(look.c));
         scroll.addView(page, fill);
         addView(scroll, broad ? new LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1) : new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         fillTabs();
@@ -76,10 +77,11 @@ final class SettingsView extends LinearLayout {
             t.setPadding(look.dp(14), 0, look.dp(14), 0);
             t.setBackground(look.shape(here ? look.accent : 0, 12));
             look.ring(t, 12);
-            t.setOnClickListener(v -> { int at = tabs.indexOfChild(v); go(name); if (tabs.getChildAt(at) != null) tabs.getChildAt(at).requestFocus(); });
+            t.setOnClickListener(v -> { int at = tabs.indexOfChild(v); go(name); Look.focus(tabs.getChildAt(at)); });
             LinearLayout.LayoutParams p = broad ? Look.wide() : look.after(0);
             if (broad) p.bottomMargin = look.dp(4); else p.rightMargin = look.dp(6);
             tabs.addView(t, p);
+            if (here) this.here = t;
         }
     }
 
@@ -87,8 +89,8 @@ final class SettingsView extends LinearLayout {
         page.removeAllViews();
         if (both) {
             LinearLayout r = look.row();
-            r.addView(look.pill("All games", !mine, () -> { mine = false; go(section); }));
-            r.addView(look.pill("Only this game", mine, () -> { mine = true; if (Settings.SECTIONS.get(section).stream().noneMatch(this::shows)) section = "Graphics"; go(section); }), look.after(8));
+            r.addView(look.pill("All games", !mine, () -> { mine = false; go(section); whose(0); }));
+            r.addView(look.pill("Only this game", mine, () -> { mine = true; if (Settings.SECTIONS.get(section).stream().noneMatch(this::shows)) section = "Graphics"; go(section); whose(1); }), look.after(8));
             LinearLayout.LayoutParams p = Look.wide(); p.bottomMargin = look.dp(12);
             page.addView(r, p);
         }
@@ -100,9 +102,10 @@ final class SettingsView extends LinearLayout {
             View v = row(i);
             LinearLayout.LayoutParams p = Look.wide(); p.bottomMargin = look.dp(6);
             page.addView(v, p);
-            if (page.getChildCount() - 1 == focus) v.requestFocus();
+            if (page.getChildCount() - 1 == focus) Look.focus(v);
         }
     }
+    private void whose(int at) { Look.focus(((ViewGroup) page.getChildAt(0)).getChildAt(at)); }
     private void heading(String s) { TextView t = look.text(s, 13, look.quiet, true); t.setPadding(look.dp(4), look.dp(12), 0, look.dp(8)); page.addView(t); }
 
     private View row(Settings.Item i) {

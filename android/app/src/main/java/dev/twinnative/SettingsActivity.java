@@ -39,6 +39,7 @@ public final class SettingsActivity extends Activity {
         getWindow().getDecorView().setBackgroundColor(look.back);
         LibraryActivity.bars(getWindow(), look);
         setContentView(page);
+        Look.first(page);
     }
 
     private void act(String what) {

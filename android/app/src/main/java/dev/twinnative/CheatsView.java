@@ -25,6 +25,7 @@ final class CheatsView extends ScrollView {
         page = look.column();
         page.setPadding(look.dp(20), look.dp(16), look.dp(20), look.dp(24));
         addView(page, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        setFocusable(false);
         fill(-1);
     }
 
@@ -47,7 +48,7 @@ final class CheatsView extends ScrollView {
             r.setOnClickListener(v -> { c.on = !c.on; store(page.indexOfChild(v)); });
             r.setOnLongClickListener(v -> { edit(c); return true; });
             page.addView(r, look.below(8));
-            if (page.getChildCount() - 1 == focus) r.requestFocus();
+            if (page.getChildCount() - 1 == focus) Look.focus(r);
         }
         if (!all.isEmpty()) page.addView(look.text("Hold one to change or remove it.", 13, look.quiet, false), look.below(12));
     }

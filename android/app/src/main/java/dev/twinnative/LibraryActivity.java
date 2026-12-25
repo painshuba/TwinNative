@@ -134,14 +134,14 @@ public final class LibraryActivity extends Activity {
             else if (ui.getBoolean("list", false)) for (Game g : now) body.addView(listRow(g), look.below(8));
             else grid(body, now);
         }
-        scroll = new ScrollView(this);
+        scroll = Look.still(new ScrollView(this));
         scroll.setFillViewport(true);
         scroll.addView(body, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         page.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         if (!games.isEmpty()) page.addView(look.hints("A", "Play", "X", "Options", "Y", "Favourite", "Start", "Settings"));
         setContentView(page);
         for (Map.Entry<View, Game> e : cards.entrySet()) if (e.getValue().dir.getName().equals(focused)) focus = e.getKey();
-        if (focus != null) focus.requestFocus();
+        if (!Look.focus(focus)) Look.first(page);
     }
 
     private View header() {
@@ -209,7 +209,7 @@ public final class LibraryActivity extends Activity {
         r.addView(split, p);
         int sort = ui.getInt("sort", 0);
         for (int i = 0; i < SORTS.length; i++) { int k = i; r.addView(look.pill(SORTS[i], i == sort, () -> { ui.edit().putInt("sort", k).apply(); build(); }), look.after(i == 0 ? 0 : 8)); }
-        HorizontalScrollView h = new HorizontalScrollView(this);
+        HorizontalScrollView h = Look.still(new HorizontalScrollView(this));
         h.setHorizontalScrollBarEnabled(false);
         h.addView(r);
         return h;

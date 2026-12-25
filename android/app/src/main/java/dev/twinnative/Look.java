@@ -33,7 +33,7 @@ final class Look {
 
     GradientDrawable shape(int colour, float radius) { GradientDrawable d = new GradientDrawable(); d.setColor(colour); d.setCornerRadius(dp(radius)); return d; }
 
-    /** The ring is drawn over a view while it has the focus: only when buttons are used, never by touch. */
+    /** The ring is drawn over a view while it has the focus. What has it keeps it when the screen is touched, so that the next press of a button counts. */
     void ring(View v, float radius) {
         GradientDrawable d = new GradientDrawable();
         d.setColor(0);
@@ -45,7 +45,30 @@ final class Look {
         v.setDefaultFocusHighlightEnabled(false);
         v.setFocusable(true);
         v.setClickable(true);
+        v.setOnFocusChangeListener((x, on) -> x.setFocusableInTouchMode(on));       // only this one: others would take a first tap for themselves
     }
+
+    /** Puts the ring on a view, also while Android takes the player for one who touches: it would keep the first press of a button for itself. */
+    static boolean focus(View v) {
+        if (v == null || !v.isFocusable()) return false;
+        v.setFocusableInTouchMode(true);
+        if (v.requestFocus()) return true;
+        v.setFocusableInTouchMode(false);
+        return false;
+    }
+    /** The ring on the first thing of a page. Asked itself, a page that is not laid out yet gives the focus to its scroll view. */
+    static boolean first(View v) {
+        if (v.getVisibility() != View.VISIBLE) return false;
+        if (v instanceof SettingsView && focus(((SettingsView) v).here)) return true;
+        if (!(v instanceof ViewGroup)) return focus(v);
+        ViewGroup g = (ViewGroup) v;
+        if (!scrolls(g) && g.isClickable() && focus(g)) return true;
+        for (int i = 0; i < g.getChildCount(); i++) if (first(g.getChildAt(i))) return true;
+        return false;
+    }
+    private static boolean scrolls(View v) { return v instanceof android.widget.ScrollView || v instanceof android.widget.HorizontalScrollView; }
+    /** A scroll view that never takes the ring itself. */
+    static <T extends View> T still(T scroll) { scroll.setFocusable(false); return scroll; }
 
     TextView text(String s, float size, int colour, boolean strong) {
         TextView t = new TextView(c);

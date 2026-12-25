@@ -401,7 +401,7 @@ public final class GameActivity extends Activity implements DisplayManager.Displ
         over.addView(page, new FrameLayout.LayoutParams(-1, -1));
         for (int i = 0; i < over.getChildCount() - 1; i++) over.getChildAt(i).setVisibility(View.GONE);
         over.setVisibility(View.VISIBLE);
-        page.requestFocus();
+        Look.first(page);
     }
     private void back() {
         int n = over.getChildCount();
@@ -409,7 +409,7 @@ public final class GameActivity extends Activity implements DisplayManager.Displ
             over.removeViewAt(n - 1);
             over.getChildAt(n - 2).setVisibility(View.VISIBLE);
             Object at = over.getChildAt(n - 2).getTag();
-            if (!(at instanceof View) || !((View) at).requestFocus()) over.getChildAt(n - 2).requestFocus();
+            if (!(at instanceof View) || !Look.focus((View) at)) Look.first(over.getChildAt(n - 2));
             return;
         }
         over.removeAllViews();
@@ -458,7 +458,7 @@ public final class GameActivity extends Activity implements DisplayManager.Displ
         tiles.add(tile("Quit", "", false, () -> { if (set.on("autoSave")) finish(); else confirm("Quit the game?", "What you did since you last saved in the game is lost.", "Quit", this::finish); }));
         boolean broad = getResources().getConfiguration().screenWidthDp >= 560;
         rows(body, tiles, broad ? 3 : 2, 8);
-        ScrollView s = new ScrollView(this);
+        ScrollView s = Look.still(new ScrollView(this));
         s.addView(body, new FrameLayout.LayoutParams(-1, -2));
         page.addView(s, new LinearLayout.LayoutParams(-1, 0, 1));
         page.addView(look.hints("A", "Choose", "B", "Back to the game"));
@@ -502,7 +502,7 @@ public final class GameActivity extends Activity implements DisplayManager.Displ
         if (!save) { cards.add(slot("quick", "Quick state", false)); cards.add(slot("auto", "On leaving", false)); }
         rows(body, cards, getResources().getConfiguration().screenWidthDp >= 560 ? 4 : 2, 10);
         body.addView(look.text(save ? "A state is the whole console at this moment. The game's own save is safer for the long run: states may not survive an update of TwinNative." : "Loading a state also brings back the game's save from that time.", 13, look.quiet, false), look.below(12));
-        ScrollView s = new ScrollView(this);
+        ScrollView s = Look.still(new ScrollView(this));
         s.addView(body, new FrameLayout.LayoutParams(-1, -2));
         page.addView(s, new LinearLayout.LayoutParams(-1, 0, 1));
         page.addView(look.hints("A", save ? "Save here" : "Load", "B", "Back"));
