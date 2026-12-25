@@ -2,6 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- only for a folder the player chooses for the games (Settings, Data): the machine needs plain file paths -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <!-- box art for the library -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <application android:label="TwinNative" android:icon="@drawable/icon" android:theme="@style/App" android:allowBackup="false" android:appCategory="game">
         <activity android:name=".LibraryActivity" android:exported="true" android:launchMode="singleTop" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density|uiMode">

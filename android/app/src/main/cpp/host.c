@@ -84,6 +84,44 @@ static void ring_push(const s16 *f, u32 n) {
     atomic_store_explicit(&ring_w, w + n, memory_order_release);
 }
 
+/* Fast forward's sound: from the many frames of one picture's time a piece is chosen that goes on well from the last
+ * one, and faded into it. The pitch stays, and there are no cuts. */
+#define PIECE 548u                          /* what is heard in one picture's time */
+#define FADE 180u
+#define SEEK 320u
+static struct { s16 in[32768][2], tail[FADE][2]; u32 n; int on; } fsnd;
+static void fast_sound_add(const s16 *f, u32 n) {
+    u32 cap = sizeof fsnd.in / sizeof *fsnd.in;
+    if (n > cap) return;
+    if (fsnd.n + n > cap) { u32 cut = fsnd.n + n - cap; memmove(fsnd.in, fsnd.in + cut, (size_t)(fsnd.n - cut) * 4); fsnd.n -= cut; }
+    memcpy(fsnd.in + fsnd.n, f, (size_t)n * 4);
+    fsnd.n += n;
+}
+static void fast_sound_out(void) {
+    static s16 out[PIECE][2];
+    if (fsnd.n < PIECE + FADE) return;
+    u32 most = fsnd.n - PIECE - FADE, at = 0;
+    if (most > SEEK) most = SEEK;
+    if (fsnd.on) {
+        float best = -1e30f;
+        for (u32 p = 0; p <= most; p += 2) {
+            float c = 0, e = 1;
+            for (u32 i = 0; i < FADE; i += 4) { float a = (float)(fsnd.tail[i][0] + fsnd.tail[i][1]), b = (float)(fsnd.in[p + i][0] + fsnd.in[p + i][1]); c += a * b; e += b * b; }
+            c = c < 0 ? -c * c / e : c * c / e;
+            if (c > best) { best = c; at = p; }
+        }
+    }
+    for (u32 i = 0; i < PIECE; i++) for (int c = 0; c < 2; c++) {
+        int v = fsnd.in[at + i][c];
+        out[i][c] = (s16)(fsnd.on && i < FADE ? (fsnd.tail[i][c] * (int)(FADE - i) + v * (int)i) / (int)FADE : v);
+    }
+    memcpy(fsnd.tail, fsnd.in + at + PIECE, sizeof fsnd.tail);
+    fsnd.on = 1;
+    ring_push(out[0], PIECE);
+    u32 keep = FADE + 20;                   /* a piece is found next time even when only one frame came */
+    if (fsnd.n > keep) { memmove(fsnd.in, fsnd.in + fsnd.n - keep, keep * 4); fsnd.n = keep; }
+}
+
 static aaudio_data_callback_result_t audio_cb(AAudioStream *st, void *user, void *out, int32_t n) {
     s16 *o = out;
     u32 r = atomic_load_explicit(&ring_r, memory_order_relaxed), have = atomic_load_explicit(&ring_w, memory_order_acquire) - r;
@@ -137,6 +175,7 @@ static u32 shown[2][SCREEN_W * SCREEN_H];
 static u32 frame_no;
 
 /* the picture options, and the machinery behind them once it was first wanted */
+static atomic_int opt_adapt = 1, now_scale = 1;     /* a smaller picture when the wanted one takes too long; the size in use */
 static atomic_int opt_scale = 1, opt_smooth, opt_soften;
 static _Atomic(Hires *) hires;
 static atomic_int hires_on, pic_ms10, pic_fps10;
@@ -197,6 +236,7 @@ static void *present(void *arg) {
     static u32 mine[2][SCREEN_W * SCREEN_H];
     static HiresImage img[2];
     u32 seen = 0;
+    int size = 0, asked = 0, count = 0, wait = 120; double cost = 0;      /* the size in use, the one it follows, pictures since the last change, how long before trying a larger one; ns a picture */
     int was = 0, pics = 0; s64 drawn = 0, mark = now_ns(), busy = 0;
     ALooper_prepare(0);
     AChoreographer *cho = AChoreographer_getInstance();
@@ -226,7 +266,10 @@ static void *present(void *arg) {
         int fresh = !idle || on != was, again = atomic_exchange(&repaint, 0);
         s64 t0 = now_ns();
         if (on) {
-            HiresOptions o = {atomic_load(&opt_scale), hz, atomic_load(&opt_soften)};
+            int want = atomic_load(&opt_scale);
+            if (want != asked || !atomic_load(&opt_adapt)) { size = asked = want; count = 0; wait = 120; cost = 0; }
+            atomic_store(&now_scale, size);
+            HiresOptions o = {size, hz, atomic_load(&opt_soften)};
             fresh = hires_draw(atomic_load(&hires), now, &o, img) || !was;
             if (!img[0].px) continue;
         } else for (int i = 0; i < 2; i++) img[i] = (HiresImage){mine[i], 1};
@@ -246,6 +289,12 @@ static void *present(void *arg) {
         pthread_mutex_unlock(&win_mu);
         s64 t1 = now_ns();
         if (fresh) { pics++; busy += t1 - t0; }
+        if (fresh && on && img[0].scale + img[1].scale > 2 && asked > 1) {
+            double due = 1e9 / (hz ? hz : 60), t = (double)(t1 - t0);
+            cost = count++ ? cost + (t - cost) * 0.1 : t;
+            if (count > 15 && cost > due * 0.95 && size > 2) { size--; count = 0; wait = wait < 1800 ? wait * 2 : wait; }
+            else if (count > wait && size < asked && cost * (size + 1) * (size + 1) / (size * size) < due * 0.75) { size++; count = 0; }
+        }
         if (t1 - mark > 500000000LL) {
             atomic_store(&pic_fps10, (int)(pics * 10000000000LL / (t1 - mark)));
             atomic_store(&pic_ms10, pics ? (int)(busy / pics / 100000) : 0);
@@ -356,6 +405,30 @@ static void crash_watch(void) {
     for (int i = 0; i < 5; i++) sigaction(crash_sig[i], &a, &crash_old[i]);
 }
 
+static void show(void) {
+    pthread_mutex_lock(&frame_mu);
+    memcpy(shown, g->fb, sizeof shown);
+    frame_no++;
+    pthread_cond_signal(&frame_cv);
+    pthread_mutex_unlock(&frame_mu);
+}
+
+/* Fast forward runs a number of the game's frames in the time of one picture, and draws only the last. The number is
+ * what the device manages, measured, up to the speed asked for, and changes rarely: each picture is then as far
+ * from the one before it as the next, which is what makes it look smooth. */
+static struct { int k, i, calm; double seen, unseen; } fwd;     /* frames a picture, which one it is, pictures without a change; ns of a frame with and without drawing */
+static void fwd_measure(int drawn, s64 ns) { double *t = drawn ? &fwd.seen : &fwd.unseen; *t = *t ? *t + ((double)ns - *t) * 0.08 : (double)ns; }
+static void fwd_choose(int most) {
+    if (fwd.k < 1) { fwd.k = most < 2 ? most : 2; fwd.calm = 0; return; }
+    double room = FRAME_NS * 0.9, un = fwd.unseen ? fwd.unseen : fwd.seen;
+    int can = un > 0 ? 1 + (int)((room - fwd.seen) / un) : 1;
+    can = can < 1 || room < fwd.seen ? 1 : can > most ? most : can;
+    fwd.calm++;
+    if (fwd.k > most) fwd.k = most;
+    else if (can < fwd.k && fwd.calm > 4) { fwd.k--; fwd.calm = 0; }
+    else if (can > fwd.k && fwd.calm > (fwd.unseen ? 20 : 4)) { fwd.k++; fwd.calm = 0; }
+}
+
 static void *machine(void *arg) {
     setpriority(PRIO_PROCESS, 0, -8);
     audio_open();
@@ -380,10 +453,10 @@ static void *machine(void *arg) {
         if (back && atomic_load(&rewinding)) {      /* steps of half a second, 12 a second; at the oldest one the picture stands still */
             s16 none[1024 * 2];
             if (rewind_pop(back, g)) {
-                g->keys = 0; g->touch_down = 0;
+                g->keys = 0; g->touch_down = 0; g->skip = g->skip_next = 0;
                 nds_run_frame(g);
                 while (nds_audio_take(g, none, 1024) == 1024) {}
-                pthread_mutex_lock(&frame_mu); memcpy(shown, g->fb, sizeof shown); frame_no++; pthread_cond_signal(&frame_cv); pthread_mutex_unlock(&frame_mu);
+                show();
             }
             next = now_ns() + 5 * FRAME_NS;
             sleep_until(next);
@@ -402,26 +475,27 @@ static void *machine(void *arg) {
         if (hi != atomic_load(&hires_on)) { hires_attach(g, hi ? atomic_load(&hires) : 0); atomic_store(&hires_on, hi); }
         if (hi) hires_time(atomic_load(&hires), next + FRAME_NS);
         if (cheats.n) cheat_run(&cheats, g);
+        int ff = atomic_load(&fast), speed = atomic_load(&ff_speed);
+        if (ff && !was_fast) { memset(&fwd, 0, sizeof fwd); fsnd.n = 0; fsnd.on = 0; }
+        g->skip = g->skip_next;             /* decided a frame ahead: its 3D layer was drawn, or not, with the last one */
+        if (ff && !g->skip) { fwd_choose(speed ? speed / 100 : 16); fwd.i = 0; }
+        g->skip_next = ff && ++fwd.i < fwd.k;
         nds_run_frame(g);
-        int ff = atomic_load(&fast), speed = ff ? atomic_load(&ff_speed) : 100, one = speed ? speed / 100 : 6;     /* one frame of `one` is shown */
-        if (one < 1) one = 1;
-        s64 due = speed ? FRAME_NS * 100 / speed : 0;
         s16 snd[1024 * 2];
-        for (u32 k; (k = nds_audio_take(g, snd, 1024)) != 0;) { if (n % (u32)one == 0) ring_push(snd, k); if (k < 1024) break; }
-        if (n % (u32)one == 0) {
-            pthread_mutex_lock(&frame_mu);
-            memcpy(shown, g->fb, sizeof shown);
-            frame_no++;
-            pthread_cond_signal(&frame_cv);
-            pthread_mutex_unlock(&frame_mu);
+        for (u32 k; (k = nds_audio_take(g, snd, 1024)) != 0;) { if (ff || fsnd.on) fast_sound_add(snd, k); else ring_push(snd, k); if (k < 1024) break; }
+        if (!g->skip) {
+            if (ff || fsnd.on) fast_sound_out();
+            if (!ff) fsnd.on = 0;
+            if (!ff) show();
         }
         if (n % 120 == 0) save_flush(g);        /* does nothing unless the game wrote to its chip */
         s64 t1 = now_ns();
         busy += t1 - t0; frames++;
+        if (ff) fwd_measure(!g->skip, t1 - t0);
         if (t1 - t0 > worst) worst = t1 - t0;
         if (t1 - t0 > FRAME_NS) late++;
         if (hint.session) {
-            if (ff != was_fast) hint.target(hint.session, due ? due : FRAME_NS / 8);
+            if (ff != was_fast) hint.target(hint.session, ff ? FRAME_NS / (speed ? speed / 100 : 8) : FRAME_NS);
             hint.report(hint.session, t1 - t0);
         }
         was_fast = ff;
@@ -433,7 +507,7 @@ static void *machine(void *arg) {
                 if (hi) {
                     int f3, pct;
                     hires_info(atomic_load(&hires), &f3, &pct);
-                    fprintf(stderr, "picture: %dx, smooth %d, soften %d: %.1f pictures a second, %.1f ms each; the game's 3D %d a second, %d%% followed\n", atomic_load(&opt_scale), atomic_load(&opt_smooth),
+                    fprintf(stderr, "picture: %dx of %dx, smooth %d, soften %d: %.1f pictures a second, %.1f ms each; the game's 3D %d a second, %d%% followed\n", atomic_load(&now_scale), atomic_load(&opt_scale), atomic_load(&opt_smooth),
                             atomic_load(&opt_soften), atomic_load(&pic_fps10) / 10.0, atomic_load(&pic_ms10) / 10.0, f3, pct);
                 }
                 fprintf(stderr, "frame %u: %.1f fps, %.0f%% of a frame, worst %.1f ms, %lld late, interpreted %llu + %llu\n", n, atomic_load(&fps10) / 10.0, atomic_load(&load10) / 10.0,
@@ -443,9 +517,11 @@ static void *machine(void *arg) {
             mark = t1; busy = 0; frames = 0;
         }
         if (g->arm9.stop && g->arm7.stop) break;
-        next = due ? next + due : t1;
-        if (t1 > next + 3 * FRAME_NS) next = t1;        /* far behind: don't rush to catch up */
+        if (g->skip) continue;              /* the frames of one picture run in one go */
+        next += FRAME_NS;
+        if (now_ns() > next + 3 * FRAME_NS) next = now_ns();        /* far behind: don't rush to catch up */
         else sleep_until(next);
+        if (ff) show();                     /* at even times, however long its frames took */
     }
     audio_close();
     rewind_free(back);
@@ -531,17 +607,17 @@ FN(void, setSurface)(JNIEnv *e, jclass k, jint i, jobject surface, jint hz) {
     pthread_mutex_unlock(&win_mu);
     pthread_mutex_lock(&frame_mu); frame_no++; pthread_cond_signal(&frame_cv); pthread_mutex_unlock(&frame_mu);
 }
-/* The picture: the 3D layer's size (1 to 6 times), pictures a second (0: the game's own), softened 2D. */
-FN(void, picture)(JNIEnv *e, jclass k, jint scale, jint smooth, jboolean soften, jint filter, jboolean colours) {
+/* The picture: the 3D layer's size (1 to 8 times), pictures a second (0: the game's own), softened 2D. */
+FN(void, picture)(JNIEnv *e, jclass k, jint scale, jint smooth, jboolean soften, jint filter, jboolean colours, jboolean adapt) {
     if ((scale > 1 || smooth || soften) && !atomic_load(&hires)) {
         long n = sysconf(_SC_NPROCESSORS_CONF);
-        Hires *h = hires_create(n >= 6 ? 4 : n > 2 ? 2 : 1);
+        Hires *h = hires_create(n >= 8 ? 5 : n >= 6 ? 4 : n > 2 ? 2 : 1);
         if (!h) fprintf(stderr, "picture: no memory for it\n");
         atomic_store(&hires, h);
     }
     atomic_store(&opt_scale, scale < 1 ? 1 : scale > HIRES_MAX ? HIRES_MAX : scale);
     atomic_store(&opt_smooth, smooth); atomic_store(&opt_soften, soften);
-    atomic_store(&opt_filter, filter); atomic_store(&opt_colours, colours); atomic_store(&repaint, 1);
+    atomic_store(&opt_filter, filter); atomic_store(&opt_colours, colours); atomic_store(&opt_adapt, adapt); atomic_store(&repaint, 1);
     pthread_mutex_lock(&frame_mu); frame_no++; pthread_cond_signal(&frame_cv); pthread_mutex_unlock(&frame_mu);
 }
 FN(void, keys)(JNIEnv *e, jclass k, jint mask) { atomic_store(&in_keys, (u32)mask); }
@@ -661,7 +737,7 @@ FN(jstring, stats)(JNIEnv *e, jclass k) {
         if (atomic_load(&hires_on)) {
             int f3, pct;
             hires_info(atomic_load(&hires), &f3, &pct);
-            snprintf(m + n, sizeof m - (size_t)n, "\npicture %.0f fps, %.1f ms each; the game draws 3D at %d fps", atomic_load(&pic_fps10) / 10.0, atomic_load(&pic_ms10) / 10.0, f3);
+            snprintf(m + n, sizeof m - (size_t)n, "\npicture %dx, %.0f fps, %.1f ms each; the game draws 3D at %d fps", atomic_load(&now_scale), atomic_load(&pic_fps10) / 10.0, atomic_load(&pic_ms10) / 10.0, f3);
         }
     }
     return (*e)->NewStringUTF(e, m);

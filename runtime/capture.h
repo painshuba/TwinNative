@@ -38,4 +38,5 @@ void capture_fifo_take(struct Nds *s, u16 *px);
  * when source A is the graphics screen), fifo the FIFO's pixels, vram_display is DISPCNT's VRAM
  * display mode (which ignores the read offset). The display has read its own VRAM line already. */
 void capture_line(struct Nds *s, int line, const u16 *gfx, const u16 *fifo, int vram_display);
+int capture_armed(struct Nds *s);       /* the next frame will be captured */
 #endif

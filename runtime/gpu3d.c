@@ -646,7 +646,7 @@ void gpu3d_line(Nds *s, u32 line) {
     if (line == 262) {                  /* before line 0: the frame engine A shows */
         u32 dispcnt;
         memcpy(&dispcnt, s->io[0], 4);
-        if ((dispcnt & 8) && (s->powcnt1 & 8)) gpu3d_render(s);     /* POWCNT1.3: rendering engine on */
+        if ((dispcnt & 8) && (s->powcnt1 & 8) && (!s->skip_next || capture_armed(s))) gpu3d_render(s);     /* POWCNT1.3: rendering engine on */
     }
     fifo_irq(s);
 }

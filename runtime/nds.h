@@ -94,6 +94,9 @@ typedef struct Nds {
     Dsi dsi;
     Capture cap;
     Hires *hi;                  /* the high resolution picture (hires.c), or NULL */
+    /* TwinNative, for fast forward: this frame's screens are not looked at, and nor are the next one's (its 3D
+     * layer is drawn at the end of this one). Everything the game can notice still happens. */
+    int skip, skip_next;
     BgRef bgref[2][2];          /* 2D engines: per engine, BG2 and BG3 */
 } Nds;
 
@@ -115,6 +118,7 @@ void nds_gxfifo_dma(Nds *s);
 
 /* gpu2d.c */
 void gpu2d_render_line(Nds *s, int engine, int line, u32 *out);
+int gpu2d_skip_line(Nds *s, int engine, int line);      /* 0 when the line must be drawn all the same */
 /* Notes writes to the affine reference points; never claims an access (returns 0). */
 int gpu2d_io_write(Nds *s, int cpu, u32 off, int size, u32 v);
 u8 *vram_engine_ptr(Nds *s, int engine, int obj, u32 offset);    /* engine-relative VRAM */

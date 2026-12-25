@@ -3,7 +3,7 @@
  * The machine draws its 256x192 screens as ever, and nothing here feeds back into it. While this is on,
  * the geometry engine also notes each polygon as the game sent it (clip space, before it is clipped and
  * rounded to whole pixels), and the 2D engine notes what lies before and behind the 3D layer at each
- * pixel. From that another thread draws the 3D layer again at 1 to 6 times the size and puts the 2D
+ * pixel. From that another thread draws the 3D layer again at 1 to 8 times the size and puts the 2D
  * layers around it, and can also draw moments between two of the game's frames (hires_draw). */
 #ifndef HIRES_H
 #define HIRES_H
@@ -12,7 +12,7 @@
 struct Nds;
 typedef struct Hires Hires;
 
-#define HIRES_MAX 6
+#define HIRES_MAX 8
 
 typedef struct { const u32 *px; int scale; } HiresImage;       /* 0xAARRGGBB, 256 * scale by 192 * scale */
 

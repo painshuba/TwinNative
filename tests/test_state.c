@@ -91,6 +91,23 @@ int main(int argc, char **argv) {
     Rewind *q = rewind_create(14u << 20, 50);
     for (int i = 0; i < 60; i++) { rewind_push(q, s); frame(s, i); need(q && rewind_bytes(q) < 32u << 20, "rewind stays within its memory"); }
     rewind_free(q); rewind_free(r);
+    /* frames nobody looks at: the game goes on the same, and the frames that are shown are the same */
+    need(!state_read(s, first, first_len, 0), "the start again");
+    {
+        int looked = 0, ok_fb = 1, ok_ram = 1; static u32 fb[N][2][256 * 192]; static u64 ram[N];
+        for (int pass = 0; pass < 2; pass++) {
+            state_read(s, first, first_len, 0); s->skip = s->skip_next = 0;
+            for (int i = 0; i < N; i++) {
+                s->skip = s->skip_next; s->skip_next = pass && (i * 7 % 5 != 1);
+                frame(s, i);
+                u64 h = fnv(0xCBF29CE484222325ull, s->ram, 0x400000); h = fnv(h, s->vram, 0xA4000); h = fnv(h, s->arm9.r, 64); h = fnv(h, s->bgref, sizeof s->bgref);
+                if (!pass) { ram[i] = h; memcpy(fb[i], s->fb, sizeof fb[i]); }
+                else { ok_ram &= h == ram[i]; if (!s->skip) { looked++; ok_fb &= !memcmp(fb[i], s->fb, sizeof fb[i]); } }
+            }
+        }
+        s->skip = s->skip_next = 0;
+        need(ok_ram && ok_fb && looked > 10 && looked < N / 2, "skipping the drawing changes nothing else");
+    }
     /* cheat codes */
     Cheats h = {0}; u32 *m = (u32 *)(s->ram + 0x300000);
 #define RUN(...) do { cheat_clear(&h); need(cheat_add(&h, __VA_ARGS__) > 0, "a code is read"); cheat_run(&h, s); } while (0)

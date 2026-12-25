@@ -31,7 +31,8 @@ Missed addresses are remembered and compiled at the next start.
 
 ## The library
 
-Cards show the last thing that was on a game's screen, or a picture you choose. The last game played is on top; the rest can be searched, sorted
+Cards show box art, the last thing that was on a game's screen, or a picture you choose. Box art comes from [GameTDB](https://www.gametdb.com), asked for once a game by
+the four-letter code in its header; nothing else is sent, and with another choice under **Settings > General > Game cards show** the app never goes online. The last game played is on top; the rest can be searched, sorted
 (A–Z, recent, most played), marked as favourites and renamed. **Settings > Data** adds a whole folder of games and makes a backup of all saves,
 states, cheats and settings. X (or a long press) on a game opens its options: its own settings, cheats, cover, and save files
 (`.sav`, as other DS emulators use). A copy of the save is kept at each start when it changed (the last 15), under Earlier saves.
@@ -72,12 +73,17 @@ one large, one above the other, or one at a time. Filters: sharp, smooth, LCD gr
 
 **Settings > Graphics**, also in the menu while a game stands behind it:
 
-- **3D resolution**, 1x to 6x. The 3D scene is drawn again from the game's own models, not stretched. 2D graphics (text, menus, sprites) stay at the DS's resolution.
+- **3D resolution**, 1x to 8x. The 3D scene is drawn again from the game's own models, not stretched. 2D graphics (text, menus, sprites) stay at the DS's resolution.
 - **Frame rate.** A DS game counts frames, so running it at more of them would speed it up. "Smooth" keeps its speed and draws moments between two
   of its 3D frames instead, up to 60 or 120 a second. The picture is then later by one of the game's 3D frames (about 1/30 s in a 30 fps game).
+- **Lower it when needed** takes a smaller resolution while a scene would not run smoothly at the chosen one. Above 6x more is drawn than the Thor's screens can
+  show; it still makes edges cleaner.
 - **Soften 2D graphics** rounds off their stairs (Scale2x).
 
-This runs beside the machine (`runtime/hires.c`) and changes nothing in it, so it cannot affect a game's logic or saves. Games that show 3D on both
+This runs beside the machine (`runtime/hires.c`) and changes nothing in it, so it cannot affect a game's logic or saves. Fast forward runs as many frames in each sixtieth of a second as the device can hold evenly, up to the chosen speed, and draws only the last of them. Its sound is
+shortened without changing the pitch.
+
+Games that show 3D on both
 screens at once keep the DS's picture.
 
 ## On the AYN Thor

@@ -826,8 +826,8 @@ void nds_run_frame(Nds *s) {
         run_cycles(s, 1536);
         if (line < 192) {
             int swap = (s->powcnt1 >> 15) & 1;
-            gpu2d_render_line(s, 0, (int)line, s->fb[swap ? 0 : 1] + line * SCREEN_W);
-            gpu2d_render_line(s, 1, (int)line, s->fb[swap ? 1 : 0] + line * SCREEN_W);
+            for (int e = 0; e < 2; e++)
+                if (!s->skip || !gpu2d_skip_line(s, e, (int)line)) gpu2d_render_line(s, e, (int)line, s->fb[swap ? e : e ^ 1] + line * SCREEN_W);
         }
         for (int cpu = 0; cpu < 2; cpu++) {
             s->dispstat[cpu] |= 2;

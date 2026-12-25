@@ -55,6 +55,8 @@ void capture_line_start(Nds *s, u32 line) {
     }
 }
 
+int capture_armed(Nds *s) { return (s->cap.cnt & BUSY) != 0; }
+
 int capture_fifo_wanted(Nds *s) {
     return s->cap.dma_ok && (((dispcnt_a(s) >> 16) & 3) == 3 || (s->cap.run && capture_wants_fifo(s)));
 }

@@ -167,7 +167,7 @@ void hires_frame(Nds *s, int drawn) {
     if (c) { c->frame = h->cur_frame; h->frame = h->cur_frame; }
     u32 next = ++h->cur_frame;
     Shot *n = h->shot[next % NSHOT];
-    h->cur = h->rd_frame && n->frame == h->rd_frame ? 0 : n;
+    h->cur = s->skip_next || (h->rd_frame && n->frame == h->rd_frame) ? 0 : n;
     if (h->cur) n->frame = 0;
     n = h->cur;
     if (n) {

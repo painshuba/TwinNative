@@ -147,6 +147,14 @@ static void ref_sync(Nds *s, int engine, int line) {
     }
 }
 
+/* A line nobody looks at: what lasts beyond it is done, the pixels are not. */
+int gpu2d_skip_line(Nds *s, int engine, int line) {
+    u32 dispcnt; memcpy(&dispcnt, s->io[0], 4);
+    if (engine == 0 && (capture_covers(s, line) || (dispcnt >> 16 & 3) == 3)) return 0;
+    ref_sync(s, engine, line);
+    return 1;
+}
+
 /* type: 1 affine (8-bit map entries), 2 extended (16-bit entries, or a bitmap when BGxCNT.7 is set),
  * 3 the large 512x1024 / 1024x512 bitmap of mode 6 (BG2, engine A) */
 static void affine_bg(Nds *s, int engine, const u8 *io, u32 dispcnt, int bg, int line, Layer *L, int type) {

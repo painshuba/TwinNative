@@ -56,8 +56,8 @@ public final class LibraryActivity extends Activity {
     private Settings settings;
     private SharedPreferences ui;
     private String search = "", focused;        // focused: the folder of the game the buttons are on
-    private boolean favourites, busy;
-    private final Map<String, Bitmap> covers = new HashMap<>();
+    private boolean favourites, busy, due, front;
+    private ScrollView scroll;
     private final Map<View, Game> cards = new HashMap<>();
 
     @Override protected void onCreate(Bundle b) {
@@ -69,12 +69,34 @@ public final class LibraryActivity extends Activity {
     }
 
     @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); openGiven(i); }
-    @Override protected void onResume() { super.onResume(); settings.load(); covers.clear(); reload(); afterCrash(); }
+    @Override protected void onResume() { super.onResume(); front = true; settings.load(); reload(); afterCrash(); }
+    @Override protected void onPause() { front = false; super.onPause(); }
     @Override protected void onSaveInstanceState(Bundle b) { super.onSaveInstanceState(b); if (picked != null) b.putString("picked", picked.dir.getPath()); }
     @Override public void onConfigurationChanged(android.content.res.Configuration c) { super.onConfigurationChanged(c); build(); }
 
     private void say(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
-    private void reload() { games = Place.reachable(this) ? Game.all(this) : new ArrayList<>(); build(); }
+    private void reload() { games = Place.reachable(this) ? Game.all(this) : new ArrayList<>(); build(); boxArt(); }
+
+    /** Asks for the box art that is missing; the page follows at most once a second. */
+    private void boxArt() {
+        if (!boxes() || games.isEmpty()) return;
+        String v;
+        try { v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (android.content.pm.PackageManager.NameNotFoundException e) { v = "?"; }
+        android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+        Covers.fetch(games, v, () -> {
+            if (due || isDestroyed()) return;
+            due = true;
+            h.postDelayed(() -> { due = false; if (!isDestroyed() && front) refresh(); }, 1000);
+        });
+    }
+    /** Builds the page again where it was: same place, same game under the ring. */
+    private void refresh() {
+        Game at = cards.get(getCurrentFocus());
+        if (at != null) remember(at);
+        int y = scroll == null ? 0 : scroll.getScrollY();
+        build();
+        scroll.post(() -> scroll.scrollTo(0, y));
+    }
 
     /** The status and navigation bars in the page's colour. */
     static void bars(Window w, Look look) {
@@ -112,7 +134,7 @@ public final class LibraryActivity extends Activity {
             else if (ui.getBoolean("list", false)) for (Game g : now) body.addView(listRow(g), look.below(8));
             else grid(body, now);
         }
-        ScrollView scroll = new ScrollView(this);
+        scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         scroll.addView(body, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         page.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
@@ -203,15 +225,10 @@ public final class LibraryActivity extends Activity {
         return out;
     }
 
-    /** The upper screen as it was last seen, when the player wants that and there is one. */
-    private Bitmap cover(Game g) {
-        File own = new File(g.dir, "cover.png");
-        if (!own.isFile() && !settings.get("cover").equals("screen")) return null;
-        return covers.computeIfAbsent(g.dir.getName(), k -> {
-            Bitmap b = BitmapFactory.decodeFile((own.isFile() ? own : g.shot()).getPath());
-            return b == null || own.isFile() || b.getWidth() != 256 || b.getHeight() != 384 ? b : Bitmap.createBitmap(b, 0, 0, 256, 192);
-        });
-    }
+    private boolean boxes() { return settings.get("cover").equals("box"); }
+    private File cover(Game g) { return Covers.of(g, settings.get("cover")); }
+    /** Height for width: a DS box is nearly square, a screen is 4:3. */
+    private float tall() { return boxes() ? 680f / 768 : .75f; }
 
     private ImageView icon(Game g) {
         ImageView v = new ImageView(this);
@@ -229,10 +246,10 @@ public final class LibraryActivity extends Activity {
         FrameLayout f = new FrameLayout(this);
         f.setBackground(look.shape(tint(g), radius));
         f.setClipToOutline(true);
-        Bitmap b = cover(g);
-        if (b != null) {
+        File c = cover(g);
+        if (c != null) {
             ImageView v = new ImageView(this);
-            v.setImageBitmap(b);
+            Covers.show(c, v);
             v.setScaleType(ImageView.ScaleType.CENTER_CROP);
             f.addView(v, new FrameLayout.LayoutParams(-1, -1));
         } else f.addView(icon(g), new FrameLayout.LayoutParams(look.dp(iconSize), look.dp(iconSize), Gravity.CENTER));
@@ -265,7 +282,7 @@ public final class LibraryActivity extends Activity {
         r.setPadding(look.dp(10), look.dp(10), look.dp(16), look.dp(10));
         r.setBackground(look.shape(look.card, 16));
         look.ring(r, 16);
-        r.addView(picture(g, 10, 48), new LinearLayout.LayoutParams(look.dp(128), look.dp(96)));
+        r.addView(picture(g, 10, 48), new LinearLayout.LayoutParams(look.dp(boxes() ? 108 : 128), look.dp(96)));
         LinearLayout t = look.column();
         t.setPadding(look.dp(16), 0, look.dp(12), 0);
         t.addView(look.text("Continue", 13, look.accent, true));
@@ -282,7 +299,7 @@ public final class LibraryActivity extends Activity {
         for (int i = 0; i < now.size(); i += columns) {
             LinearLayout r = new LinearLayout(this);
             for (int k = i; k < i + columns; k++) {
-                LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, look.dp((width - 12f * (columns - 1)) / columns * .75f), 1);
+                LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, look.dp((width - 12f * (columns - 1)) / columns * tall()), 1);
                 if (k > i) p.leftMargin = look.dp(12);
                 r.addView(k < now.size() ? card(now.get(k)) : new View(this), p);
             }
@@ -373,8 +390,8 @@ public final class LibraryActivity extends Activity {
         o.accept("Settings for this game", () -> settings(g, false));
         o.accept("Cheats", () -> settings(g, true));
         o.accept("Rename", () -> ask("Name in the library", g.shown(), "OK", s -> { g.name = s.equals(g.title) ? "" : s; g.writeMine(); reload(); }));
-        File own = new File(g.dir, "cover.png");
-        if (own.isFile()) o.accept("Remove the cover picture", () -> { own.delete(); covers.clear(); build(); });
+        File own = Covers.own(g);
+        if (own.isFile()) o.accept("Remove the cover picture", () -> { own.delete(); build(); });
         else o.accept("Choose a cover picture", () -> pick(COVER, Intent.ACTION_OPEN_DOCUMENT, null));
         o.accept("Save files", () -> saves(g));
         o.accept("Compile again", () -> { g.pack().delete(); play(g); });
@@ -566,7 +583,7 @@ public final class LibraryActivity extends Activity {
                     try (InputStream in = getContentResolver().openInputStream(u)) { b = BitmapFactory.decodeStream(in); }
                     if (b == null) throw new IOException("this is not a picture");
                     int w = Math.min(640, b.getWidth());
-                    Game.writePicture(new File(g.dir, "cover.png"), Bitmap.createScaledBitmap(b, w, Math.max(1, b.getHeight() * w / b.getWidth()), true));
+                    Game.writePicture(Covers.own(g), Bitmap.createScaledBitmap(b, w, Math.max(1, b.getHeight() * w / b.getWidth()), true));
                     msg = null;
                 } else {
                     try (OutputStream out = getContentResolver().openOutputStream(u, "wt")) {
@@ -580,7 +597,7 @@ public final class LibraryActivity extends Activity {
                 }
             } catch (IOException | RuntimeException e) { msg = "That did not work: " + e.getMessage(); }
             String m = msg;
-            runOnUiThread(() -> { if (m != null) say(m); covers.clear(); if (!isDestroyed()) reload(); });
+            runOnUiThread(() -> { if (m != null) say(m); if (!isDestroyed()) reload(); });
         }).start();
     }
 

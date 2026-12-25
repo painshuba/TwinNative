@@ -87,9 +87,9 @@ int main(int argc, char **argv) {
         HiresImage im[2]; HiresOptions o = {1, 0, 0}; int top = 0;
         hires_draw(h, due, &o, im); double d0 = differs(s->fb[top], im[top], 0), d1 = differs(s->fb[top], im[top], 1);
         if (dir) { ppm(dir, "ds", (HiresImage){s->fb[top], 1}); char n[40]; snprintf(n, sizeof n, "%s_1x", c[i].name); ppm(dir, n, im[top]); snprintf(n, sizeof n, "%s_ds", c[i].name); ppm(dir, n, (HiresImage){s->fb[top], 1}); }
-        double worst = 0; for (o.scale = 2; o.scale <= 6; o.scale++) { hires_draw(h, due, &o, im); if (im[top].scale != o.scale) { printf("FAILED: %s: scale %d\n", c[i].name, im[top].scale); bad = 1; } double e = differs(s->fb[top], im[top], 1); if (e > worst) worst = e; if (dir && o.scale == 4) { char n[40]; snprintf(n, sizeof n, "%s_4x", c[i].name); ppm(dir, n, im[top]); } }
+        double worst = 0; for (o.scale = 2; o.scale <= 8; o.scale++) { hires_draw(h, due, &o, im); if (im[top].scale != o.scale) { printf("FAILED: %s: scale %d\n", c[i].name, im[top].scale); bad = 1; } double e = differs(s->fb[top], im[top], 1); if (e > worst) worst = e; if (dir && o.scale == 4) { char n[40]; snprintf(n, sizeof n, "%s_4x", c[i].name); ppm(dir, n, im[top]); } }
         int ok = d1 < 3.3 && worst < 3.3;      /* the floor's far tiles are finer than a pixel, and the DS rounds corners to whole pixels */ bad |= !ok;
-        printf("%s %-9s at 1x %.2f%% of pixels differ from the DS's (%.2f%% beyond a neighbour); at 2x-6x up to %.2f%%\n", ok ? "  ok  " : "FAILED", c[i].name, d0, d1, worst);
+        printf("%s %-9s at 1x %.2f%% of pixels differ from the DS's (%.2f%% beyond a neighbour); at 2x-8x up to %.2f%%\n", ok ? "  ok  " : "FAILED", c[i].name, d0, d1, worst);
     }
     /* a game with 3D at 30 a second: between two of its frames things must be on their way */
     io16(0x60, 0x01); io16(0x50, 0); io16(0x6C, 0);
@@ -108,9 +108,9 @@ int main(int argc, char **argv) {
     /* the machine and the picture on their own threads, as in the app, with the options changing */
     { int n = 200, pics = 0; pthread_t th; pthread_create(&th, 0, play, &n); for (int k = 0; k < 400; k++) { o = (HiresOptions){1 + k / 40 % 4, k / 100 % 2 ? 120 : 0, k / 60 % 2}; pics += hires_draw(h, 1000000000 + (s64)k * FR, &o, im); usleep(300); } pthread_join(th, 0); if (pics < 20) { printf("FAILED: %d pictures from a running game\n", pics); bad = 1; } else printf("  ok   %d pictures while the game ran on another thread\n", pics); }
     /* softened 2D and odd moments: nothing to compare, but every size must come out whole */
-    for (int q = 1; q <= 6; q++) for (int soft = 0; soft < 2; soft++) { o = (HiresOptions){q, 60 * (q & 1), soft}; run(); hires_draw(h, due - 5 * FR * (q % 3), &o, im); if (im[0].scale % q || im[0].scale > 6 || !im[1].px) { printf("FAILED: %dx softened %d gives %dx\n", q, soft, im[0].scale); bad = 1; } }
+    for (int q = 1; q <= 8; q++) for (int soft = 0; soft < 2; soft++) { o = (HiresOptions){q, 60 * (q & 1), soft}; run(); hires_draw(h, due - 5 * FR * (q % 3), &o, im); if (im[0].scale % q || im[0].scale > 8 || !im[1].px) { printf("FAILED: %dx softened %d gives %dx\n", q, soft, im[0].scale); bad = 1; } }
     if (dir) {
-        struct timespec a, b; for (int q = 1; q <= 6; q++) { o = (HiresOptions){q, 0, 0}; clock_gettime(CLOCK_MONOTONIC, &a); for (int k = 0; k < 20; k++) { o.soften = k & 1; o.soften = 0; o.smooth = 0; run(); hires_draw(h, due, &o, im); } clock_gettime(CLOCK_MONOTONIC, &b); printf("       %dx: %.1f ms a picture, the machine's frame included\n", q, ((double)(b.tv_sec - a.tv_sec) * 1e3 + (double)(b.tv_nsec - a.tv_nsec) * 1e-6) / 20); }
+        struct timespec a, b; for (int q = 1; q <= 8; q++) { o = (HiresOptions){q, 0, 0}; clock_gettime(CLOCK_MONOTONIC, &a); for (int k = 0; k < 20; k++) { o.soften = k & 1; o.soften = 0; o.smooth = 0; run(); hires_draw(h, due, &o, im); } clock_gettime(CLOCK_MONOTONIC, &b); printf("       %dx: %.1f ms a picture, the machine's frame included\n", q, ((double)(b.tv_sec - a.tv_sec) * 1e3 + (double)(b.tv_nsec - a.tv_nsec) * 1e-6) / 20); }
     }
     return bad;
 }
