@@ -106,7 +106,7 @@ int main(int argc, char **argv) {
     int ok = order && steps >= 34 && at[1] < at[0] / steps * 1.6 && fps == 30 && pct > 90; bad |= !ok;
     printf("%s in-between frames: %d even steps (mean %.2f, largest %.2f pixels) where the game made 9; %d%% of polygons followed, 3D at %d a second\n", ok ? "  ok  " : "FAILED", steps, at[0] / steps, at[1], pct, fps);
     /* the machine and the picture on their own threads, as in the app, with the options changing */
-    { int n = 200, pics = 0; pthread_t th; pthread_create(&th, 0, play, &n); for (int k = 0; k < 400; k++) { o = (HiresOptions){1 + k / 40 % 4, k / 100 % 2 ? 120 : 0, k / 60 % 2}; pics += hires_draw(h, 1000000000 + (s64)k * FR, &o, im); usleep(300); } pthread_join(th, 0); if (pics < 20) { printf("FAILED: %d pictures from a running game\n", pics); bad = 1; } else printf("  ok   %d pictures while the game ran on another thread\n", pics); }
+    { int n = 200, pics = 0, early = 0; pthread_t th; pthread_create(&th, 0, play, &n); for (int k = 0; k < 400; k++) { o = (HiresOptions){1 + k / 40 % 4, k / 100 % 2 ? 120 : 0, k / 60 % 2}; pics += hires_draw(h, 1000000000 + (s64)k * FR, &o, im); early += hires_ahead(h, &o); usleep(300); } pthread_join(th, 0); if (pics < 20 || !early) { printf("FAILED: %d pictures from a running game, %d drawn ahead\n", pics, early); bad = 1; } else printf("  ok   %d pictures while the game ran on another thread, %d times drawn ahead\n", pics, early); }
     /* the 3D layer is kept between frames and drawn ahead: the picture must be the one drawn afresh */
     {
         static u32 kept[256 * 192 * 16]; int ahead = 0, same = 1; size_t len = sizeof kept;
