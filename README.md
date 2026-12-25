@@ -89,6 +89,9 @@ screens at once keep the DS's picture.
 ## On the AYN Thor
 
 - The bottom screen goes only to the handheld's own second display, never to a TV or a screen recording.
+- Pictures go straight to each display, and a newer one replaces one still waiting (`direct.h`). In Android's usual queue every picture is shown in turn, and on the lower
+  display, which refreshes no faster than the DS draws, what once waits keeps waiting. **Quick pictures** in the graphics settings turns this off. "Show speed: Everything" shows
+  how old the buttons are when each display takes the picture made from them.
 - Android can keep a game on the small cores when it is not the top app. A busy game moves itself to the large ones, and Android 13's
   performance hints ask for higher clocks when frames take long.
 - Closing the lid puts Android to sleep, which pauses the game and writes its save, as on a DS.

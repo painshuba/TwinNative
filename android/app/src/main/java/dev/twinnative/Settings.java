@@ -66,6 +66,7 @@ final class Settings {
         list("filter", "sharp", true, "Filter", "", "sharp", "Sharp pixels", "smooth", "Smooth", "grid", "LCD grid", "lines", "Scanlines");
         onOff("soften", false, true, "Soften 2D graphics", "Rounds off the stairs in sprites and text.");
         onOff("colours", false, true, "DS colours", "Paler, like the console's own panels.");
+        onOff("direct", true, false, "Quick pictures", "Shows each picture as soon as it is ready. Turn it off if a screen stays black or flickers.");
         list("swapped", "0", true, "Upper display shows", "", "0", "The top screen", "1", "The bottom screen");
         list("size", "fit", true, "Size", "", "fit", "As large as fits, 4:3", "whole", "Whole pixels only", "fill", "Fill the display (stretched)");
         list("alignUpper", "middle", true, "Position on the upper display", "", "top", "Top", "middle", "Middle", "bottom", "Bottom");

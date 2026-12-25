@@ -56,6 +56,7 @@ final class ScreenView extends SurfaceView implements SurfaceHolder.Callback {
         if (screen != 1) return false;
         int a = e.getActionMasked();
         boolean down = a != MotionEvent.ACTION_UP && a != MotionEvent.ACTION_CANCEL;
+        if (a == MotionEvent.ACTION_DOWN) requestUnbufferedDispatch(e);      // each movement at once, not with the next refresh
         if (buzz && a == MotionEvent.ACTION_DOWN) performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
         Native.touch(down, (int) (e.getX() * 256 / Math.max(1, getWidth())), (int) (e.getY() * 192 / Math.max(1, getHeight())));
         return true;

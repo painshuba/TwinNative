@@ -214,7 +214,7 @@ public final class GameActivity extends Activity implements DisplayManager.Displ
 
     // ---- the two screens ----
 
-    private String layoutKey() { return swapped + set.get("size") + set.get("alignUpper") + set.get("alignLower") + set.get("single") + set.get("gap") + set.get("buzz"); }
+    private String layoutKey() { return swapped + set.get("size") + set.get("alignUpper") + set.get("alignLower") + set.get("single") + set.get("gap") + set.get("buzz") + set.get("direct"); }
 
     private ScreenView screen(android.content.Context c, int which) { return new ScreenView(c, which, set.get("size"), set.on("buzz")); }
     private int align(String key) { String v = set.get(key); return Gravity.CENTER_HORIZONTAL | (v.equals("top") ? Gravity.TOP : v.equals("bottom") ? Gravity.BOTTOM : Gravity.CENTER_VERTICAL); }
@@ -225,6 +225,7 @@ public final class GameActivity extends Activity implements DisplayManager.Displ
         Native.touch(false, 0, 0);
         closeOther();
         screens.removeAllViews();
+        Native.direct(set.on("direct"));
         Display d = Displays.second(this, displays);
         shownOn = d == null ? -1 : d.getDisplayId();
         first = screen(this, swapped ? 1 : 0);

@@ -15,6 +15,7 @@ final class Native {
     static native void setSurface(int screen, Surface surface, int hz);
     static native void picture(int scale, int smooth, boolean soften, int filter, boolean colours, boolean adapt);
     static native void play(int fastSpeed, boolean fastMute, int volume, int delay, int rewind, int clockShift);
+    static native void direct(boolean on);
     static native void keys(int mask);
     static native void touch(boolean down, int x, int y);
     static native void fastForward(boolean on);

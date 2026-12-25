@@ -60,6 +60,7 @@ static Pack pack;
 static char learned_path[512];
 static pthread_t machine_th, present_th;
 static atomic_int running, paused, parked, fast, volume_off;
+static atomic_uint in_tap, in_press;         /* a touch and buttons that came since the last frame, even when they are gone again */
 static atomic_uint in_keys, in_touch;       /* touch: bit 31 down, x in 8-15, y in 0-7 */
 static atomic_int ff_speed = 400, ff_mute;    /* percent, 0: as fast as it goes */
 static atomic_int volume = 256, delay = 1640;   /* of 256; sound frames to keep waiting */
@@ -164,15 +165,19 @@ static void audio_open(void) {
     AAudioStream_requestStart(stream);
 }
 
+#include "direct.h"
+
 /* ---- the screens ---- */
 /* Pictures are enlarged by whole pixels to at least 4 times the DS's before the display's own smooth
  * scaling: sharp pixels at any size. */
 static int enlarged(int scale) { int s = scale; while (s < 4) s += scale; return s; }
 static pthread_mutex_t win_mu = PTHREAD_MUTEX_INITIALIZER, frame_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t frame_cv = PTHREAD_COND_INITIALIZER;
-static struct { ANativeWindow *w; int size, hz, rate, dirty; s64 posted; } win[2];      /* size: enlargement its buffers have; hz: the most its display can show */
+static struct { ANativeWindow *w; Direct *d; int size, hz, rate, dirty; s64 posted; } win[2];      /* size: enlargement its buffers have; hz: the most its display can show */
 static u32 shown[2][SCREEN_W * SCREEN_H];
 static u32 frame_no;
+static s64 frame_born;                      /* when the buttons and the touch were read for the frame in `shown` */
+static atomic_int opt_direct = 1;
 
 /* the picture options, and the machinery behind them once it was first wanted */
 static atomic_int opt_adapt = 1, now_scale = 1;     /* a smaller picture when the wanted one takes too long; the size in use */
@@ -192,32 +197,67 @@ static u32 panel(u32 p) {
 }
 static u32 dim(u32 q, u32 of4) { return 0xFF000000u | ((q & 0xFF00FF) * of4 >> 2 & 0xFF00FF) | ((q & 0xFF00) * of4 >> 2 & 0xFF00); }
 
-static void blit(int i, const u32 *src, int scale) {
+static void paint(u32 *bits, int stride, const u32 *src, int scale, int size, int filter, int colours) {
     static u32 row[SCREEN_W * HIRES_MAX];
-    ANativeWindow *w = win[i].w;
-    int filter = atomic_load(&opt_filter), colours = atomic_load(&opt_colours);
-    int size = filter == SMOOTH ? scale : enlarged(scale), k = size / scale, sw = SCREEN_W * scale;      /* smooth: the display does all of the enlarging */
-    if (win[i].size != size) { ANativeWindow_setBuffersGeometry(w, SCREEN_W * size, SCREEN_H * size, WINDOW_FORMAT_RGBX_8888); win[i].size = size; }
-    ANativeWindow_Buffer b;
-    if (ANativeWindow_lock(w, &b, 0)) return;
-    if (b.width >= SCREEN_W * size && b.height >= SCREEN_H * size)
-        for (int y = 0; y < SCREEN_H * scale; y++) {
-            u32 *d = (u32 *)b.bits + (size_t)(y * k) * (size_t)b.stride;
-            const u32 *p = src + y * sw;
-            if (colours) { for (int x = 0; x < sw; x++) row[x] = panel(p[x]); p = row; }
-            if (k == 1) for (int x = 0; x < sw; x++) d[x] = RGBX(p[x]);
-            else for (int x = 0; x < sw; x++) { u32 q = RGBX(p[x]); for (int j = 0; j < k; j++) d[x * k + j] = q; }
-            if (filter == GRID) for (int x = size - 1; x < sw * k; x += size) d[x] = dim(d[x], 3);       /* a gap after each of the DS's own pixels */
-            int last = filter >= GRID && (y * k + k) % size == 0;
-            for (int j = 1; j < k - last; j++) memcpy(d + (size_t)j * (size_t)b.stride, d, (size_t)(sw * k) * 4);
-            if (last) {
-                u32 *g = d + (size_t)(k - 1) * (size_t)b.stride;
-                for (int x = 0; x < sw * k; x++) g[x] = dim(d[x], filter == GRID ? 3 : 2);
-            }
+    int k = size / scale, sw = SCREEN_W * scale;
+    for (int y = 0; y < SCREEN_H * scale; y++) {
+        u32 *d = bits + (size_t)(y * k) * (size_t)stride;
+        const u32 *p = src + y * sw;
+        if (colours) { for (int x = 0; x < sw; x++) row[x] = panel(p[x]); p = row; }
+        if (k == 1) for (int x = 0; x < sw; x++) d[x] = RGBX(p[x]);
+        else for (int x = 0; x < sw; x++) { u32 q = RGBX(p[x]); for (int j = 0; j < k; j++) d[x * k + j] = q; }
+        if (filter == GRID) for (int x = size - 1; x < sw * k; x += size) d[x] = dim(d[x], 3);       /* a gap after each of the DS's own pixels */
+        int last = filter >= GRID && (y * k + k) % size == 0;
+        for (int j = 1; j < k - last; j++) memcpy(d + (size_t)j * (size_t)stride, d, (size_t)(sw * k) * 4);
+        if (last) {
+            u32 *g = d + (size_t)(k - 1) * (size_t)stride;
+            for (int x = 0; x < sw * k; x++) g[x] = dim(d[x], filter == GRID ? 3 : 2);
         }
-    ANativeWindow_unlockAndPost(w);
+    }
 }
 
+/* 0 when no picture was free: the next one goes instead */
+static int blit(int i, const u32 *src, int scale, float rate, s64 born) {
+    ANativeWindow *w = win[i].w;
+    int filter = atomic_load(&opt_filter), colours = atomic_load(&opt_colours);
+    int size = filter == SMOOTH ? scale : enlarged(scale);      /* smooth: the display does all of the enlarging */
+    if (win[i].d) {
+        u32 *px; int stride, k = direct_begin(win[i].d, SCREEN_W * size, SCREEN_H * size, &px, &stride);
+        if (k == -1) return 0;
+        if (k >= 0) {
+            paint(px, stride, src, scale, size, filter, colours);
+            direct_end(win[i].d, k, ANativeWindow_getWidth(w), ANativeWindow_getHeight(w), rate, born);
+            return 1;
+        }
+        fprintf(stderr, "screen %d: no direct pictures here\n", i);
+        direct_close(win[i].d); win[i].d = 0;
+    }
+    if (win[i].size != size) { ANativeWindow_setBuffersGeometry(w, SCREEN_W * size, SCREEN_H * size, WINDOW_FORMAT_RGBX_8888); ANativeWindow_setFrameRate(w, rate, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT); win[i].size = size; }
+    ANativeWindow_Buffer b;
+    if (ANativeWindow_lock(w, &b, 0)) return 1;
+    if (b.width >= SCREEN_W * size && b.height >= SCREEN_H * size) paint(b.bits, b.stride, src, scale, size, filter, colours);
+    ANativeWindow_unlockAndPost(w);
+    return 1;
+}
+/* win_mu held */
+static void put(int i, HiresImage img, int smooth_hz, s64 now, s64 born) {
+    if (!win[i].w) return;
+    int rate = smooth_hz ? smooth_hz < win[i].hz ? smooth_hz : win[i].hz : 60;
+    if (win[i].rate != rate) { if (win[i].rate) win[i].size = 0; win[i].rate = rate; }
+    /* the lower screen refreshes less often than the upper one: more than it shows would only wait in line */
+    if (!win[i].dirty || (smooth_hz && now - win[i].posted < 1000000000LL / win[i].hz - 3000000)) return;
+    if (!blit(i, img.px, img.scale, rate == 60 ? 59.8261f : (float)rate, born)) return;
+    win[i].dirty = 0; win[i].posted = now;
+}
+
+/* how old the buttons are when the display takes the picture made from them */
+static void delays(char *out, size_t n) {
+    out[0] = 0;
+    if (pthread_mutex_trylock(&win_mu)) return;         /* being drawn to: not worth waiting for */
+    int a = win[0].d ? atomic_load(&win[0].d->delay10) : 0, b = win[1].d ? atomic_load(&win[1].d->delay10) : 0;
+    pthread_mutex_unlock(&win_mu);
+    if (a || b) snprintf(out, n, "delay: top %.0f ms, bottom %.0f ms", a / 10.0, b / 10.0);
+}
 static s64 now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000LL + t.tv_nsec; }
 
 static s64 vsync_at;
@@ -235,7 +275,8 @@ static s64 next_vsync(AChoreographer *c) {
 static void *present(void *arg) {
     static u32 mine[2][SCREEN_W * SCREEN_H];
     static HiresImage img[2];
-    u32 seen = 0;
+    u32 seen = 0; s64 born = 0;
+    int flat[2] = {0, 0};                   /* no 3D on this screen in the last picture: it needs nothing drawn anew and need not wait */
     int size = 0, asked = 0, count = 0, wait = 120; double cost = 0;      /* the size in use, the one it follows, pictures since the last change, how long before trying a larger one; ns a picture */
     int was = 0, pics = 0; s64 drawn = 0, mark = now_ns(), busy = 0;
     ALooper_prepare(0);
@@ -260,11 +301,18 @@ static void *present(void *arg) {
         }
         if (!atomic_load(&running)) return 0;
         pthread_mutex_lock(&frame_mu);
-        seen = frame_no;
-        if (!on) memcpy(mine, shown, sizeof mine);
+        int came = frame_no != seen;
+        seen = frame_no; born = frame_born;
+        if (came || !on) memcpy(mine, shown, sizeof mine);
         pthread_mutex_unlock(&frame_mu);
         int fresh = !idle || on != was, again = atomic_exchange(&repaint, 0);
         s64 t0 = now_ns();
+        int plain = on && !atomic_load(&opt_soften);
+        if (plain && came && (flat[0] || flat[1])) {
+            pthread_mutex_lock(&win_mu);
+            for (int i = 0; i < 2; i++) if (flat[i]) { win[i].dirty = 1; put(i, (HiresImage){mine[i], 1}, 0, now, born); }
+            pthread_mutex_unlock(&win_mu);
+        }
         if (on) {
             int want = atomic_load(&opt_scale);
             if (want != asked || !atomic_load(&opt_adapt)) { size = asked = want; count = 0; wait = 120; cost = 0; }
@@ -276,15 +324,12 @@ static void *present(void *arg) {
         fresh |= again;
         was = on;
         pthread_mutex_lock(&win_mu);
-        for (int i = 0; i < 2; i++) {
-            if (!win[i].w) continue;
-            if (fresh) win[i].dirty = 1;
-            int rate = on && hz ? hz < win[i].hz ? hz : win[i].hz : 60;
-            if (win[i].rate != rate) { ANativeWindow_setFrameRate(win[i].w, rate == 60 ? 59.8261f : (float)rate, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT); win[i].rate = rate; }
-            /* the lower screen refreshes less often than the upper one: more than it shows would only wait in line */
-            if (!win[i].dirty || (on && hz && now - win[i].posted < 1000000000LL / win[i].hz - 3000000)) continue;
-            blit(i, img[i].px, img[i].scale);
-            win[i].dirty = 0; win[i].posted = now;
+        for (int k = 0, first = img[0].scale > img[1].scale; k < 2; k++) {      /* the quick one first */
+            int i = k ^ first, was_flat = flat[i];
+            flat[i] = plain && img[i].scale == 1;
+            if (again) win[i].dirty = 1;
+            if (flat[i] && was_flat) put(i, (HiresImage){mine[i], 1}, 0, now, born);        /* gone already, unless no picture was free */
+            else { if (fresh) win[i].dirty = 1; put(i, img[i], on ? hz : 0, now, born); }
         }
         pthread_mutex_unlock(&win_mu);
         s64 t1 = now_ns();
@@ -405,9 +450,11 @@ static void crash_watch(void) {
     for (int i = 0; i < 5; i++) sigaction(crash_sig[i], &a, &crash_old[i]);
 }
 
+static s64 read_at;
 static void show(void) {
     pthread_mutex_lock(&frame_mu);
     memcpy(shown, g->fb, sizeof shown);
+    frame_born = read_at;
     frame_no++;
     pthread_cond_signal(&frame_cv);
     pthread_mutex_unlock(&frame_mu);
@@ -436,6 +483,7 @@ static void *machine(void *arg) {
     s64 next = now_ns(), mark = next, busy = 0, worst = 0, late = 0, logged = next;
     int frames = 0, was_fast = 0;
     Rewind *back = 0; int back_secs = 0;
+    u32 tap = 0; int tap_left = 0;
     for (u32 n = 1; atomic_load(&running); n++) {
         if (atomic_load(&paused)) {
             save_flush(g);
@@ -465,7 +513,11 @@ static void *machine(void *arg) {
         }
         if (back && n % 30 == 0) rewind_push(back, g);
         s64 t0 = now_ns();
-        u32 t = atomic_load(&in_touch), in = atomic_load(&in_keys);
+        if (!g->skip_next) read_at = t0;
+        u32 t = atomic_load(&in_touch), in = atomic_load(&in_keys) | atomic_exchange(&in_press, 0), fresh_tap = atomic_exchange(&in_tap, 0);
+        /* games look at the touch screen a few times before they believe it: a tap lasts three frames at least */
+        if (fresh_tap) { tap = fresh_tap; tap_left = 3; }
+        if (tap_left > 0) { tap_left--; if (!(t >> 31)) t = tap; }
         g->keys = (u16)(in & 0xFFF);
         g->blow = in >> 12 & 1;
         if (g->lid != (int)(in >> 13 & 1)) nds_lid(g, in >> 13 & 1);
@@ -512,6 +564,9 @@ static void *machine(void *arg) {
                 }
                 fprintf(stderr, "frame %u: %.1f fps, %.0f%% of a frame, worst %.1f ms, %lld late, interpreted %llu + %llu\n", n, atomic_load(&fps10) / 10.0, atomic_load(&load10) / 10.0,
                         (double)worst * 1e-6, (long long)late, (unsigned long long)g->arm9.interp_insns, (unsigned long long)g->arm7.interp_insns);
+                char lag[80];
+                delays(lag, sizeof lag);
+                if (lag[0]) fprintf(stderr, "%s\n", lag);
                 logged = t1; worst = 0; late = 0;
             }
             mark = t1; busy = 0; frames = 0;
@@ -602,7 +657,9 @@ FN(void, setSurface)(JNIEnv *e, jclass k, jint i, jobject surface, jint hz) {
     ANativeWindow *w = surface ? ANativeWindow_fromSurface(e, surface) : 0;
     i &= 1;
     pthread_mutex_lock(&win_mu);            /* waits for a frame being drawn: the old surface may go after this returns */
+    if (win[i].d) direct_close(win[i].d);
     if (win[i].w) ANativeWindow_release(win[i].w);
+    win[i].d = w && atomic_load(&opt_direct) ? direct_open(w) : 0;
     win[i].w = w; win[i].size = 0; win[i].rate = 0; win[i].hz = hz < 60 ? 60 : hz; win[i].dirty = 1; win[i].posted = 0;
     pthread_mutex_unlock(&win_mu);
     pthread_mutex_lock(&frame_mu); frame_no++; pthread_cond_signal(&frame_cv); pthread_mutex_unlock(&frame_mu);
@@ -620,10 +677,16 @@ FN(void, picture)(JNIEnv *e, jclass k, jint scale, jint smooth, jboolean soften,
     atomic_store(&opt_filter, filter); atomic_store(&opt_colours, colours); atomic_store(&opt_adapt, adapt); atomic_store(&repaint, 1);
     pthread_mutex_lock(&frame_mu); frame_no++; pthread_cond_signal(&frame_cv); pthread_mutex_unlock(&frame_mu);
 }
-FN(void, keys)(JNIEnv *e, jclass k, jint mask) { atomic_store(&in_keys, (u32)mask); }
+FN(void, keys)(JNIEnv *e, jclass k, jint mask) {
+    u32 was = atomic_exchange(&in_keys, (u32)mask);
+    atomic_fetch_or(&in_press, (u32)mask & ~was & 0xFFF);
+}
+/* For screens from the next setSurface on: pictures straight to the display (direct.h). */
+FN(void, direct)(JNIEnv *e, jclass k, jboolean on) { atomic_store(&opt_direct, on); }
 FN(void, touch)(JNIEnv *e, jclass k, jboolean down, jint x, jint y) {
     x = x < 0 ? 0 : x > 255 ? 255 : x; y = y < 0 ? 0 : y > 191 ? 191 : y;
-    atomic_store(&in_touch, (down ? 1u << 31 : 0) | (u32)x << 8 | (u32)y);
+    u32 now = (down ? 1u << 31 : 0) | (u32)x << 8 | (u32)y, was = atomic_exchange(&in_touch, now);
+    if (down && !(was >> 31)) atomic_store(&in_tap, now);
 }
 FN(void, fastForward)(JNIEnv *e, jclass k, jboolean on) { atomic_store(&fast, on); }
 FN(void, mute)(JNIEnv *e, jclass k, jboolean on) { atomic_store(&volume_off, on); }
@@ -728,7 +791,7 @@ FN(void, stop)(JNIEnv *e, jclass k) {
 }
 /* frames per second, percent of the frame time used, instructions interpreted so far; or "!" when the game crashed */
 FN(jstring, stats)(JNIEnv *e, jclass k) {
-    char m[260];
+    char m[340];
     if (!g) return 0;
     if (g->arm9.stop || g->arm7.stop) snprintf(m, sizeof m, "!the game stopped at %08x (ARM%d)", g->arm9.stop ? g->arm9.r[15] : g->arm7.r[15], g->arm9.stop ? 9 : 7);
     else {
@@ -739,6 +802,12 @@ FN(jstring, stats)(JNIEnv *e, jclass k) {
             hires_info(atomic_load(&hires), &f3, &pct);
             snprintf(m + n, sizeof m - (size_t)n, "\npicture %dx, %.0f fps, %.1f ms each; the game draws 3D at %d fps", atomic_load(&now_scale), atomic_load(&pic_fps10) / 10.0, atomic_load(&pic_ms10) / 10.0, f3);
         }
+    }
+    if (m[0] != '!') {
+        char late[80] = "";
+        delays(late, sizeof late);
+        size_t n = strlen(m);
+        if (late[0]) snprintf(m + n, sizeof m - n, "\n%s", late);
     }
     return (*e)->NewStringUTF(e, m);
 }
